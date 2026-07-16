@@ -51,7 +51,7 @@ class PairConfig:
 
 
 def load_config(name_or_path: str) -> PairConfig:
-    """Load a YAML config by name (``dev-ratio``) or explicit path.
+    """Load a YAML config by name (``dev``) or explicit path.
 
     Configs live in ``configs/`` and are selected with ``--config`` so that the
     same command line runs on the M1 and on Colab. Nothing in this package

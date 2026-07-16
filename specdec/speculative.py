@@ -1,0 +1,305 @@
+"""Speculative decoding: the core algorithm.
+
+Implements Leviathan et al. Algorithm 1 (arXiv:2211.17192, ICML 2023), which is
+the same algorithm as Chen et al.'s Algorithm 2 (arXiv:2302.01318) modulo their
+inverted notation. Here, always: **p = target, q = draft**.
+
+One iteration
+-------------
+1. **Draft.** Run the draft autoregressively for gamma steps, keeping each
+   ``q'(x_i | prefix, x_<i)``.
+2. **Verify in ONE pass.** Run the target once over
+   ``[last_committed_token, x_1, ..., x_gamma]``. See :func:`_verify` -- this is
+   the step the whole algorithm exists for.
+3. **Accept/reject.** Sequentially, accept ``x_i`` with probability
+   ``min(1, p'(x_i)/q'(x_i))``; on the first rejection stop and emit a correction
+   drawn from ``norm(max(0, p' - q'))``.
+4. **Bonus.** If all gamma were accepted, the (gamma+1)-th target distribution is
+   sitting there already paid for, so emit a free token from it.
+5. **Roll back** both KV caches to the accepted prefix.
+
+Each iteration therefore emits between 1 and gamma+1 tokens, and never zero --
+even a total rejection still emits the correction token, so the loop always makes
+progress.
+
+Why it is exact
+---------------
+Per position, the emitted-token law is
+``min(q',p') + max(0, p'-q') = p'`` exactly (split on the sign). The residual's
+normaliser is exactly ``1-beta``, which is what makes it collapse. The tests assert
+this identity directly rather than trusting the prose.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+
+from .baseline import DecodeConfig, DecodeResult
+from .cache import KVCache
+from .sampling import (
+    acceptance_prob,
+    apply_sampling_transform,
+    residual_probs,
+    sample_from_probs,
+)
+
+
+@dataclass
+class SpecStats:
+    """Per-run acceptance bookkeeping.
+
+    ``alpha`` is defined exactly as the paper's estimator: accepted draft tokens
+    over *proposed* draft tokens. Note the denominator counts every token the
+    draft proposed, including those after a rejection that were discarded unread --
+    those are the wasted work that makes large gamma stop paying.
+    """
+
+    iterations: int = 0
+    proposed: int = 0
+    accepted: int = 0
+    emitted: int = 0
+    accepted_lengths: list[int] = field(default_factory=list)
+    draft_forward_passes: int = 0
+    target_forward_passes: int = 0
+
+    @property
+    def acceptance_rate(self) -> float:
+        """alpha = accepted / proposed."""
+        return self.accepted / self.proposed if self.proposed else float("nan")
+
+    @property
+    def mean_accepted_length(self) -> float:
+        """E[tokens per iteration]. Compare against theory Eq. (1)."""
+        n = len(self.accepted_lengths)
+        return sum(self.accepted_lengths) / n if n else float("nan")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "iterations": self.iterations,
+            "proposed_draft_tokens": self.proposed,
+            "accepted_draft_tokens": self.accepted,
+            "emitted_tokens": self.emitted,
+            "acceptance_rate_alpha": self.acceptance_rate,
+            "mean_accepted_length": self.mean_accepted_length,
+            "accepted_length_histogram": _histogram(self.accepted_lengths),
+            "draft_forward_passes": self.draft_forward_passes,
+            "target_forward_passes": self.target_forward_passes,
+        }
+
+
+def _histogram(values: list[int]) -> dict[str, int]:
+    hist: dict[str, int] = {}
+    for v in values:
+        hist[str(v)] = hist.get(str(v), 0) + 1
+    return dict(sorted(hist.items(), key=lambda kv: int(kv[0])))
+
+
+@torch.inference_mode()
+def generate_speculative(
+    draft_model,
+    target_model,
+    input_ids: torch.Tensor,
+    config: DecodeConfig,
+    gamma: int = 4,
+    generator: torch.Generator | None = None,
+    eos_token_id: int | None = None,
+) -> DecodeResult:
+    """Speculative decoding. Emits exactly the target model's distribution.
+
+    Args:
+        draft_model: the cheap proposal model (q).
+        target_model: the model whose distribution we must reproduce (p).
+        input_ids: ``(1, L)``. Batch > 1 arrives with the batch ablation; the
+            ragged-acceptance handling it needs is a separate design problem and
+            faking it here would produce a decoder that is subtly wrong at B>1.
+        config: decoding parameters. ``strict`` enables the cache invariant.
+        gamma: draft length per iteration.
+        generator: explicit RNG stream.
+        eos_token_id: stop once emitted.
+    """
+    if gamma < 1:
+        raise ValueError(f"gamma must be >= 1, got {gamma}")
+    if input_ids.dim() != 2 or input_ids.shape[0] != 1:
+        raise ValueError(
+            f"speculative decoding currently supports batch size 1, got shape "
+            f"{tuple(input_ids.shape)}"
+        )
+
+    device = input_ids.device
+    prompt_len = input_ids.shape[1]
+    seq = input_ids
+    stats = SpecStats()
+
+    draft_cache = KVCache.empty(name="draft", strict=config.strict)
+    target_cache = KVCache.empty(name="target", strict=config.strict)
+
+    # Prime both on prompt[:-1], establishing cache_len == seq_len - 1 before the
+    # first iteration. Same shape as the baseline, deliberately: one invariant,
+    # two decoders.
+    if prompt_len > 1:
+        draft_model(input_ids=seq[:, :-1], past_key_values=draft_cache.cache, use_cache=True)
+        target_model(input_ids=seq[:, :-1], past_key_values=target_cache.cache, use_cache=True)
+        stats.draft_forward_passes += 1
+        stats.target_forward_passes += 1
+
+    def transform(logits: torch.Tensor) -> torch.Tensor:
+        # The identical transform for both models. Not a helper for brevity --
+        # it is the thing that must not diverge between draft and target.
+        return apply_sampling_transform(
+            logits,
+            temperature=config.temperature,
+            top_k=config.top_k,
+            top_p=config.top_p,
+        )
+
+    while stats.emitted < config.max_new_tokens:
+        seq_len = seq.shape[1]
+        # The target is exact. The draft may lag by one -- and only one -- when the
+        # previous iteration accepted every token; see cache.crop_to_at_most.
+        target_cache.check(seq_len)
+        draft_cache.check(seq_len, allow_lag=1)
+
+        # Never draft further than the caller could use. An iteration emits up to
+        # this_gamma + 1 tokens (accepted, plus the correction-or-bonus), so
+        # drafting `budget` tokens can overshoot by one on the final iteration --
+        # drafting `budget - 1` cannot. The max(1, .) keeps gamma >= 1 when a
+        # single token is left; that case is handled by truncation at commit.
+        budget = config.max_new_tokens - stats.emitted
+        this_gamma = min(gamma, max(1, budget - 1))
+
+        # ---------------- 1. Draft ----------------
+        draft_tokens: list[torch.Tensor] = []
+        q_probs: list[torch.Tensor] = []
+
+        # Feed everything the draft has not seen, ending at the last committed
+        # token. Normally that is 1 token; it is 2 when the draft is catching up
+        # after a full-accept iteration. Either way it is ONE forward pass, so the
+        # catch-up is free -- which is why the draft is allowed to lag at all.
+        pending = seq[:, draft_cache.length :]
+        for i in range(this_gamma):
+            out = draft_model(
+                input_ids=pending if i == 0 else draft_tokens[-1].unsqueeze(-1),
+                past_key_values=draft_cache.cache,
+                use_cache=True,
+            )
+            stats.draft_forward_passes += 1
+            q = transform(out.logits[:, -1, :])
+            x = sample_from_probs(q, generator=generator)
+            draft_tokens.append(x)
+            q_probs.append(q)
+
+        # ---------------- 2. Verify in one pass ----------------
+        # THE POINT OF THE ALGORITHM. Feed [last_committed, x_1..x_gamma] to the
+        # target once. Causal masking means position i attends only to positions
+        # <= i, so the logits at position i are exactly what the target would have
+        # produced from the prefix up to i -- no more, no less. One forward pass
+        # therefore yields all gamma+1 distributions:
+        #     logits[:, 0] = p'(. | prefix)
+        #     logits[:, 1] = p'(. | prefix, x_1)
+        #     ...
+        #     logits[:, gamma] = p'(. | prefix, x_1..x_gamma)
+        # At batch 1 this costs about the same as the single-token pass vanilla
+        # decoding would have made anyway, because it is memory-bandwidth bound
+        # and gamma extra tokens barely move the bandwidth bill. Verification is
+        # nearly free; everything the draft gets right is profit.
+        verify_input = torch.cat([seq[:, -1:], torch.stack(draft_tokens, dim=1)], dim=1)
+        target_out = target_model(
+            input_ids=verify_input,
+            past_key_values=target_cache.cache,
+            use_cache=True,
+        )
+        stats.target_forward_passes += 1
+        target_logits = target_out.logits  # (1, this_gamma + 1, V)
+
+        # ---------------- 3. Accept / reject ----------------
+        n_accepted = 0
+        for i in range(this_gamma):
+            p_i = transform(target_logits[:, i, :])
+            q_i = q_probs[i]
+            token = draft_tokens[i]
+
+            # r < min(1, p'(x)/q'(x)). Computed via the same pure function the
+            # analytic tests verify, rather than re-derived inline here.
+            accept_p = acceptance_prob(p_i, q_i).gather(-1, token.unsqueeze(-1)).squeeze(-1)
+            r = torch.rand(accept_p.shape, generator=generator, device=accept_p.device)
+            if bool((r < accept_p).item()):
+                n_accepted += 1
+            else:
+                break
+
+        stats.proposed += this_gamma
+        stats.accepted += n_accepted
+
+        # ---------------- 4. Correction or bonus ----------------
+        # Leviathan Algorithm 1 unifies these: take p'_{n+1}, replace it with the
+        # residual iff n < gamma, then sample one token from whatever it now is.
+        # The correction token and the bonus token are the same line of code --
+        # which is why there is no branch here beyond choosing the distribution.
+        final_probs = transform(target_logits[:, n_accepted, :])
+        if n_accepted < this_gamma:
+            final_probs = residual_probs(final_probs, q_probs[n_accepted])
+        extra = sample_from_probs(final_probs, generator=generator)
+
+        # ---------------- Commit ----------------
+        committed = draft_tokens[:n_accepted] + [extra]
+
+        # Truncate to the caller's budget. Only reachable when a single token was
+        # left (this_gamma was floored at 1, so the iteration could still produce
+        # two). Dropping the surplus is sound: the emitted tokens remain a prefix
+        # of a correctly-sampled sequence, which is exactly what max_new_tokens
+        # asks for.
+        if len(committed) > budget:
+            committed = committed[:budget]
+
+        new_tokens = torch.stack(committed, dim=1)
+        seq = torch.cat([seq, new_tokens], dim=1)
+
+        stats.iterations += 1
+        stats.emitted += len(committed)
+        stats.accepted_lengths.append(len(committed))
+
+        # ---------------- 5. Roll back ----------------
+        # Both caches ran ahead over tokens that may not have survived. Crop to the
+        # committed prefix minus one, restoring the invariant.
+        keep = seq.shape[1] - 1
+        target_cache.crop(keep)
+        # The draft is at most at keep, and exactly one short after a full accept,
+        # because it never processed its own final proposal.
+        draft_cache.crop_to_at_most(keep)
+
+        # ---------------- EOS ----------------
+        # Checked over the committed tokens only. A draft token after an EOS is
+        # discarded rather than emitted: the target never actually sanctioned the
+        # continuation past EOS, so keeping it would put tokens in the output that
+        # the target's distribution does not support.
+        if eos_token_id is not None:
+            flat = new_tokens[0].tolist()
+            if eos_token_id in flat:
+                cut = flat.index(eos_token_id) + 1
+                overrun = len(flat) - cut
+                if overrun:
+                    seq = seq[:, : seq.shape[1] - overrun]
+                    stats.emitted -= overrun
+                    stats.accepted_lengths[-1] = cut
+                    keep = seq.shape[1] - 1
+                    target_cache.crop_to_at_most(keep)
+                    draft_cache.crop_to_at_most(keep)
+                break
+
+    generated = seq[:, prompt_len:]
+    return DecodeResult(
+        sequences=seq,
+        new_tokens=generated,
+        num_forward_passes=stats.target_forward_passes,
+        stats={
+            "decoder": "speculative",
+            "gamma": gamma,
+            "prompt_len": prompt_len,
+            "num_new_tokens": int(generated.shape[1]),
+            **config.to_dict(),
+            **stats.to_dict(),
+        },
+    )

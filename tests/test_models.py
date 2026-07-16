@@ -26,19 +26,12 @@ from specdec.models import (
 # --------------------------------------------------------------------------
 
 
-def test_load_dev_ratio_config() -> None:
-    cfg = load_config("dev-ratio")
-    assert cfg.draft_model == "gpt2"
-    assert cfg.target_model == "gpt2-large"
-    assert cfg.dtype == "fp32"
-    assert cfg.device == "cpu", "the test suite must never touch MPS"
-
-
-def test_load_dev_fast_config() -> None:
-    cfg = load_config("dev-fast")
+def test_load_dev_config() -> None:
+    cfg = load_config("dev")
     assert cfg.draft_model == "gpt2"
     assert cfg.target_model == "gpt2-medium"
-    assert cfg.device == "cpu"
+    assert cfg.dtype == "fp32"
+    assert cfg.device == "cpu", "the test suite must never touch MPS"
 
 
 def test_bench_config_is_cuda_and_fp16() -> None:
@@ -162,11 +155,11 @@ def test_model_vocab_smaller_than_tokenizer_is_caught() -> None:
 
 
 @pytest.mark.needs_model
-def test_real_gpt2_pair_shares_a_tokenizer() -> None:
-    """gpt2 and gpt2-large really do share a vocabulary -- verified, not assumed."""
+def test_real_dev_pair_shares_a_tokenizer() -> None:
+    """The real dev pair shares a vocabulary -- verified, not taken from the card."""
     transformers = pytest.importorskip("transformers")
-    # Tokenizer files only -- this test does not need gpt2-large's weights.
-    draft = transformers.AutoTokenizer.from_pretrained("gpt2")
-    target = transformers.AutoTokenizer.from_pretrained("gpt2-large")
+    cfg = load_config("dev")
+    draft = transformers.AutoTokenizer.from_pretrained(cfg.draft_model)
+    target = transformers.AutoTokenizer.from_pretrained(cfg.target_model)
     info = assert_tokenizer_compatible(draft, target)
     assert info["tokenizer_vocab_size"] == 50257

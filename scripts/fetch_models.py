@@ -7,8 +7,7 @@ means the cache has to be filled deliberately, here.
 
 Downloads are resumable: huggingface_hub keeps ``.incomplete`` blobs and picks up
 where it left off, so an interrupted run can simply be re-run. That matters on a
-slow link -- the dev machine measured ~260 KB/s against the HF CDN, which puts
-gpt2-large (~3.1GB) in the multi-hour range.
+slow link -- the dev machine measured ~260 KB/s against the HF CDN.
 """
 
 from __future__ import annotations
@@ -80,7 +79,7 @@ def main() -> int:
     else:
         # Benchmark weights are large and only ever needed on Colab, so they are
         # not fetched by default onto a laptop with a disk quota.
-        names = ["dev-ratio", "dev-fast"]
+        names = ["dev"]
 
     repos: list[str] = []
     for name in names:

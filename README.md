@@ -126,7 +126,7 @@ Two machines, and the split is deliberate.
 | --- | --- | --- |
 | Machine | Apple M1 MacBook Air, 8GB | Google Colab free tier |
 | Accelerator | none used (CPU only) | NVIDIA T4 16GB |
-| Models | `gpt2` + `gpt2-large` (fp32) | `Qwen2.5-0.5B` + `Qwen2.5-3B` (fp16) |
+| Models | `gpt2` + `gpt2-medium` (fp32) | `Qwen2.5-0.5B` + `Qwen2.5-3B` (fp16) |
 | Produces | correctness results | **every timing number** |
 
 The M1 Air is fanless and thermally throttles under sustained load, so **no latency

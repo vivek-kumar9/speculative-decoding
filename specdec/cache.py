@@ -85,26 +85,47 @@ class KVCache:
         if max_length < current:
             self.cache.crop(max_length)
 
+    def crop_to_at_most(self, max_length: int) -> None:
+        """Crop to ``max_length`` only if the cache is longer; otherwise no-op.
+
+        Exists for the draft cache specifically. After an iteration in which every
+        draft token was accepted, the draft cache is legitimately *one short* of
+        the committed prefix -- it never processed its own final proposal, because
+        doing so would cost a forward pass whose logits the algorithm never reads.
+        Asking :meth:`crop` to extend would (correctly) raise there, so the draft
+        uses this instead and re-syncs by catching up on its next forward pass.
+        """
+        if self.length > max_length:
+            self.crop(max_length)
+
     def reset(self) -> None:
         """Drop all cached state."""
         self.cache = DynamicCache()
 
-    def check(self, seq_len: int) -> None:
+    def check(self, seq_len: int, allow_lag: int = 0) -> None:
         """Assert the invariant ``cache_len == seq_len - 1``.
 
         ``seq_len`` is the number of committed tokens, including the one whose
         logits we are about to consume. No-op unless ``strict``, so the assertion
         costs nothing on the benchmark path while remaining available whenever a
         result looks suspicious.
+
+        ``allow_lag`` permits the cache to be up to that many positions *behind*
+        the invariant, but never ahead. Only the draft cache uses it, and only for
+        lag 1 -- see :meth:`crop_to_at_most` for why that state is legitimate.
+        Being *ahead* is never legitimate for either model: it means draft tokens
+        advanced the cache and were not rolled back, which is the silent-wrongness
+        bug this class exists to catch. So the tolerance is deliberately one-sided.
         """
         if not self.strict:
             return
         expected = seq_len - 1
         actual = self.length
-        if actual != expected:
+        if actual > expected or actual < expected - allow_lag:
+            tolerance = f" (lag of up to {allow_lag} permitted)" if allow_lag else ""
             raise CacheInvariantError(
                 f"{self.name}: cache invariant violated.\n"
-                f"  expected cache_len == seq_len - 1 == {expected}\n"
+                f"  expected cache_len == seq_len - 1 == {expected}{tolerance}\n"
                 f"  actual   cache_len == {actual}\n"
                 f"  seq_len  == {seq_len}\n"
                 f"  drift    == {actual - expected:+d}\n"

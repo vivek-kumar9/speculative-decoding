@@ -44,10 +44,9 @@ def is_cached(repo: str) -> bool:
 def require_model(repo: str) -> None:
     """Skip the calling test unless ``repo``'s weights are cached locally.
 
-    Checked per-model rather than as one blanket gate: gpt2 (124M) downloads in
-    minutes while gpt2-large (774M) can take hours on a slow link, and the tests
-    that only need gpt2 -- including the greedy-parity gate -- should not be held
-    hostage to a large download they never touch.
+    Checked per-model rather than as one blanket gate, so a test that only needs
+    gpt2 -- including the greedy-parity gate -- is not held hostage to a weight
+    file it never touches.
 
     The message is actionable on purpose. A bare connection-error traceback from
     inside huggingface_hub tells a reader nothing about what to do next.

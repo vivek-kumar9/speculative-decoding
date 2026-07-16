@@ -1,0 +1,36 @@
+# The single dev + correctness config. Runs on the M1 Air, CPU only.
+#
+# Why gpt2-medium and not gpt2-large:
+#   The tempting argument for a 774M target is the ~6x parameter ratio, on the
+#   theory that it makes alpha-vs-c interesting locally. It does not. c is the
+#   ratio of one draft forward pass to one target forward pass -- a *timing*
+#   measurement -- and this machine is stipulated non-publishable for timing
+#   (fanless, thermally throttles). So the ratio buys nothing here that
+#   gpt2-medium doesn't, while costing 3.1GB on a 94%-full disk and 2-3 hours on
+#   a ~260 KB/s link. alpha-vs-c lives on Colab with the Qwen pair, where c is
+#   actually measurable.
+#
+# What this config is for: correctness. Distributional equivalence, cache
+# rollback, greedy parity. None of those care about the size ratio.
+#
+# fp32, not fp16: MPS fp16 has accumulation quirks that would make the chi-square
+# test flake, and debugging a non-bug is the most expensive kind of debugging.
+#
+# device: cpu, not mps. The test suite never touches MPS -- correctness must not
+# depend on a backend whose numerics this project does not validate.
+#
+# Rollback coverage is deliberately NOT left to this pair's acceptance rate.
+# Rollback only executes on rejection, so any real pair exercises it only as often
+# as it happens to disagree -- coverage by sampling luck. tests/test_speculative.py
+# drives every rollback path deterministically with a stub draft instead. This
+# config is the integration check on top of that, not the source of coverage.
+name: dev
+draft_model: gpt2          # 124M
+target_model: gpt2-medium  # 355M
+dtype: fp32
+device: cpu
+seed: 1234
+notes: >
+  Dev/correctness pair, ~2.0GB total, ungated, identical tokenizer. NOT a
+  benchmarking target: the M1 Air is fanless and thermally throttles, so no
+  latency number from this config may enter the README.
