@@ -1,0 +1,228 @@
+"""Model-pair loading, tokenizer compatibility, and config resolution.
+
+Speculative decoding is only correct if the draft and target share an identical
+token space. If they disagree about even one token id, the acceptance test
+compares probabilities of two different symbols -- and the failure is silent,
+because the output is still fluent text drawn from *some* distribution, just not
+the target's. Model cards are not a trustworthy source for this, so
+:func:`assert_tokenizer_compatible` checks the actual vocabularies.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import yaml
+from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase
+
+from .device import resolve_device, resolve_dtype
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_DIR = REPO_ROOT / "configs"
+
+
+@dataclass(frozen=True)
+class PairConfig:
+    """A resolved draft/target experiment configuration."""
+
+    name: str
+    draft_model: str
+    target_model: str
+    dtype: str
+    device: str
+    seed: int
+    notes: str = ""
+    raw: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "config_name": self.name,
+            "draft_model": self.draft_model,
+            "target_model": self.target_model,
+            "dtype": self.dtype,
+            "device": self.device,
+            "seed": self.seed,
+        }
+
+
+def load_config(name_or_path: str) -> PairConfig:
+    """Load a YAML config by name (``dev-ratio``) or explicit path.
+
+    Configs live in ``configs/`` and are selected with ``--config`` so that the
+    same command line runs on the M1 and on Colab. Nothing in this package
+    hardcodes a model pair.
+    """
+    path = Path(name_or_path)
+    if not path.exists():
+        candidate = CONFIG_DIR / f"{name_or_path}.yaml"
+        if not candidate.exists():
+            available = sorted(p.stem for p in CONFIG_DIR.glob("*.yaml"))
+            raise FileNotFoundError(
+                f"no config {name_or_path!r}; available: {available}"
+            )
+        path = candidate
+
+    with path.open() as fh:
+        data = yaml.safe_load(fh)
+
+    missing = {"draft_model", "target_model"} - data.keys()
+    if missing:
+        raise ValueError(f"config {path} is missing required keys: {sorted(missing)}")
+
+    return PairConfig(
+        name=data.get("name", path.stem),
+        draft_model=data["draft_model"],
+        target_model=data["target_model"],
+        dtype=data.get("dtype", "auto"),
+        device=data.get("device", "auto"),
+        seed=int(data.get("seed", 1234)),
+        notes=data.get("notes", ""),
+        raw=data,
+    )
+
+
+def _vocab_fingerprint(tokenizer: PreTrainedTokenizerBase) -> str:
+    """A stable hash of a tokenizer's full token->id mapping.
+
+    Sorted by id then token so the digest is independent of dict ordering. This
+    compares the *entire* mapping, not just its size: two tokenizers can share a
+    vocab_size while disagreeing on assignments, which is precisely the failure
+    mode that would corrupt the acceptance test.
+    """
+    vocab = tokenizer.get_vocab()
+    payload = json.dumps(sorted(vocab.items(), key=lambda kv: (kv[1], kv[0])))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class TokenizerMismatch(AssertionError):
+    """Raised when a draft/target pair do not share an identical token space."""
+
+
+def assert_tokenizer_compatible(
+    draft_tokenizer: PreTrainedTokenizerBase,
+    target_tokenizer: PreTrainedTokenizerBase,
+    draft_model: PreTrainedModel | None = None,
+    target_model: PreTrainedModel | None = None,
+) -> dict[str, Any]:
+    """Verify draft and target share one token space. Raises on mismatch.
+
+    Checks, in order of how badly each would corrupt results:
+
+    1. Full vocab fingerprint equality (token -> id maps identical).
+    2. ``config.vocab_size`` equality, when models are supplied.
+
+    Note on (2): a model's ``config.vocab_size`` may legitimately *exceed*
+    ``len(tokenizer)`` -- embeddings are often padded up to a multiple of 64 for
+    kernel efficiency, leaving unreachable rows. So we require the two models to
+    agree with each other, and require each to cover the tokenizer, rather than
+    demanding exact equality with the tokenizer.
+
+    Returns a provenance dict for the results JSON.
+    """
+    draft_fp = _vocab_fingerprint(draft_tokenizer)
+    target_fp = _vocab_fingerprint(target_tokenizer)
+
+    if draft_fp != target_fp:
+        draft_vocab, target_vocab = draft_tokenizer.get_vocab(), target_tokenizer.get_vocab()
+        only_draft = set(draft_vocab) - set(target_vocab)
+        only_target = set(target_vocab) - set(draft_vocab)
+        reassigned = {
+            tok for tok in set(draft_vocab) & set(target_vocab)
+            if draft_vocab[tok] != target_vocab[tok]
+        }
+        raise TokenizerMismatch(
+            "draft and target tokenizers differ, so speculative decoding cannot be "
+            "correct on this pair.\n"
+            f"  vocab sizes: draft={len(draft_vocab)} target={len(target_vocab)}\n"
+            f"  tokens only in draft:  {len(only_draft)} (e.g. {sorted(only_draft)[:5]})\n"
+            f"  tokens only in target: {len(only_target)} (e.g. {sorted(only_target)[:5]})\n"
+            f"  tokens with different ids: {len(reassigned)} "
+            f"(e.g. {sorted(reassigned)[:5]})"
+        )
+
+    info: dict[str, Any] = {
+        "vocab_fingerprint": draft_fp[:16],
+        "tokenizer_vocab_size": len(draft_tokenizer.get_vocab()),
+    }
+
+    if draft_model is not None and target_model is not None:
+        d_size = int(draft_model.config.vocab_size)
+        t_size = int(target_model.config.vocab_size)
+        if d_size != t_size:
+            raise TokenizerMismatch(
+                f"config.vocab_size differs: draft={d_size} target={t_size}. The "
+                "acceptance test compares probability vectors elementwise and "
+                "requires a shared index space."
+            )
+        tok_size = len(draft_tokenizer.get_vocab())
+        if d_size < tok_size:
+            raise TokenizerMismatch(
+                f"config.vocab_size ({d_size}) is smaller than the tokenizer vocab "
+                f"({tok_size}): some tokens have no logit."
+            )
+        info["model_vocab_size"] = d_size
+        info["vocab_padding"] = d_size - tok_size
+
+    return info
+
+
+@dataclass
+class ModelPair:
+    """A loaded draft/target pair sharing one tokenizer."""
+
+    draft: PreTrainedModel
+    target: PreTrainedModel
+    tokenizer: PreTrainedTokenizerBase
+    device: torch.device
+    dtype: torch.dtype
+    config: PairConfig
+    compat: dict[str, Any]
+
+    @property
+    def eos_token_id(self) -> int | None:
+        return self.tokenizer.eos_token_id
+
+    def provenance(self) -> dict[str, Any]:
+        return {**self.config.to_dict(), **self.compat}
+
+
+def load_pair(config: PairConfig | str, device: str | None = None) -> ModelPair:
+    """Load a draft/target pair, asserting tokenizer compatibility at load time.
+
+    The compatibility assertion runs here, once, rather than being left to the
+    decoding loop to discover. ``device``/``dtype`` come from the config unless
+    explicitly overridden.
+    """
+    cfg = load_config(config) if isinstance(config, str) else config
+    dev = resolve_device(device or cfg.device)
+    dtype = resolve_dtype(cfg.dtype, dev)
+
+    draft_tok = AutoTokenizer.from_pretrained(cfg.draft_model)
+    target_tok = AutoTokenizer.from_pretrained(cfg.target_model)
+
+    draft = AutoModelForCausalLM.from_pretrained(cfg.draft_model, dtype=dtype)
+    target = AutoModelForCausalLM.from_pretrained(cfg.target_model, dtype=dtype)
+
+    compat = assert_tokenizer_compatible(draft_tok, target_tok, draft, target)
+
+    draft = draft.to(dev).eval()
+    target = target.to(dev).eval()
+
+    # GPT-2 has no pad token; batching needs one and EOS is the conventional pick.
+    if target_tok.pad_token_id is None:
+        target_tok.pad_token = target_tok.eos_token
+
+    return ModelPair(
+        draft=draft,
+        target=target,
+        tokenizer=target_tok,
+        device=dev,
+        dtype=dtype,
+        config=cfg,
+        compat=compat,
+    )

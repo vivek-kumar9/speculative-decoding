@@ -1,0 +1,11 @@
+# Draft-size ablation: the alpha-versus-c tradeoff made concrete.
+# A 1.5B draft should raise alpha (better proposals) while also raising c (each
+# proposal costs more). Which wins is an empirical question -- that is the point.
+name: bench-t4-draft1.5b
+draft_model: Qwen/Qwen2.5-1.5B-Instruct
+target_model: Qwen/Qwen2.5-3B-Instruct
+dtype: fp16
+device: cuda
+seed: 1234
+notes: >
+  Alternative draft for the draft-size ablation. Colab only. NOT YET RUN.

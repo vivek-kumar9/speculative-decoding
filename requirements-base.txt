@@ -1,0 +1,29 @@
+# Exact pins for everything EXCEPT torch. Installs identically on the M1 and on Colab.
+#
+# Every version here is the version actually resolved and tested on the dev
+# machine (Python 3.12.0, macOS arm64), read back from `pip list`. None are
+# guessed.
+#
+# torch is deliberately absent -- see requirements-mac.txt (local dev) and the
+# Colab bootstrap cell (which uses the runtime's preinstalled build). Rationale:
+# correctness runs on the Mac and benchmarks run on Colab, so the two machines
+# never need matching torch, and a ~2.5GB reinstall per ephemeral Colab session
+# buys nothing. Reproducibility on the benchmark machine comes from pinning the
+# Colab *runtime image*; the resolved torch version is recorded into every
+# results JSON instead of being pinned.
+#
+# transformers is pinned to the last stable 4.x. The 5.x line rewrote the cache
+# APIs that specdec/cache.py depends on. Verified empirically on 4.57.6:
+# DynamicCache.crop(max_length) is present and rolls back GPT-2 caches correctly
+# (see tests/test_cache.py).
+
+transformers==4.57.6
+tokenizers==0.22.2
+safetensors==0.8.0
+huggingface_hub==0.36.2
+hf-xet==1.5.1
+numpy==2.5.1
+PyYAML==6.0.3
+scipy==1.18.0
+matplotlib==3.11.0
+pytest==9.1.1

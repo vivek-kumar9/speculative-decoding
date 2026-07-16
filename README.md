@@ -1,0 +1,198 @@
+# Speculative Decoding
+
+A from-scratch implementation of speculative decoding, built to be measured rather
+than demoed. The decoding loop is written directly against an explicit KV cache —
+no `model.generate(assistant_model=...)`, no library speculative path.
+
+**Status: Phases 0–1 complete. No benchmark has been run yet, so this README
+contains no performance numbers. Every `TODO` below is a run that has not
+happened.**
+
+---
+
+## The algorithm
+
+Autoregressive decoding is memory-bandwidth bound at batch 1: generating one token
+requires streaming every model parameter through the accelerator, so the time per
+token is set by model size divided by memory bandwidth, almost regardless of how
+much arithmetic the chip could do. The FLOPs sit idle.
+
+Speculative decoding spends those idle FLOPs. A small **draft** model proposes γ
+tokens cheaply; the large **target** model then checks all of them *in a single
+forward pass*, and a rejection-sampling rule decides how many to keep — while
+provably preserving the target model's exact output distribution.
+
+**Notation.** Following Leviathan et al.: `p` is the target, `q` is the draft.
+(Chen et al. use the opposite convention — their `q` is the target. Mixing the two
+inverts the acceptance ratio, which still produces fluent text while silently
+sampling from the wrong distribution. This repo uses Leviathan's convention
+everywhere.) A prime — `p'`, `q'` — denotes a distribution *after* the
+temperature/top-k/top-p transform.
+
+### The causal-masking trick
+
+This is the part that makes the algorithm pay. Having drafted `x̃_1..x̃_γ`, we run
+the target **once** over the sequence `[last_committed_token, x̃_1, ..., x̃_γ]`.
+Because attention is causally masked, position `i` in that sequence can only attend
+to positions `≤ i` — so the logits at each position are exactly the distribution
+the target *would have produced* had it been fed only the prefix up to that point.
+One forward pass therefore yields all γ+1 distributions:
+
+```
+p'(·|prefix), p'(·|prefix, x̃_1), ..., p'(·|prefix, x̃_1..γ)
+```
+
+That single pass costs about the same as the one pass vanilla decoding would have
+spent to produce a *single* token, because at batch 1 it is bandwidth-bound and γ
+extra tokens barely move the bandwidth bill. This is the whole point: verification
+is nearly free, so anything the draft gets right is pure profit.
+
+### The rejection rule
+
+For `i = 1..γ`, draw `r ~ U(0,1)` and accept `x̃_i` iff
+
+```
+r < min(1, p'(x̃_i) / q'(x̃_i))
+```
+
+On the first rejection, emit one correction token drawn from the normalised
+residual `norm(max(0, p' - q'))` and discard the rest of the draft. If all γ are
+accepted, emit a free **bonus token** from the (γ+1)-th target distribution. So an
+iteration emits between 1 and γ+1 tokens, and never zero.
+
+Leviathan's Algorithm 1 unifies the correction and bonus cases: it sets
+`p'(x) ← p_{n+1}(x)`, replaces it with the residual only when `n < γ`, and then
+samples one token from whatever `p'` now is. The correction token and the bonus
+token are the *same line of code*.
+
+**Why it is exact.** For a single position, the emitted-token law is
+
+```
+P(emit t) = q'(t)·min(1, p'(t)/q'(t))  +  (1-β)·norm(max(0, p'-q'))(t)
+          = min(q'(t), p'(t))          +  max(0, p'(t) - q'(t))
+          = p'(t)
+```
+
+splitting on the sign of `p'-q'`. The residual's normalising constant is exactly
+`1-β`, where `β = Σ_x min(p'(x), q'(x))` is the acceptance rate — which is what
+makes the second term collapse. `tests/test_sampling.py` asserts this identity
+directly, to 1e-6, with no model loaded.
+
+### Greedy falls out
+
+At `temperature=0` the transform makes `p'` and `q'` one-hot. The general rule then
+collapses to "accept iff the draft's argmax equals the target's argmax", and the
+residual collapses to a one-hot on the target's argmax. So greedy speculative
+decoding provably emits the target's greedy sequence — **with no branch in the
+decoder**. This repo verifies that it falls out of the general path rather than
+special-casing it.
+
+### Theory
+
+With acceptance rate α and cost coefficient `c` (the ratio of one draft forward
+pass to one target forward pass — *measured*, not inferred from parameter counts):
+
+```
+E[tokens per iteration] = (1 - α^(γ+1)) / (1 - α)              [Leviathan Eq. 1]
+speedup                 = (1 - α^(γ+1)) / ((1 - α)·(γc + 1))   [Leviathan Thm 3.8]
+```
+
+There is no closed form for the optimal γ; the paper finds it numerically, and so
+does `specdec/theory.py`. Improvement requires `α > c` (Corollary 3.9).
+
+---
+
+## Results
+
+**TODO — no benchmark has been run.** Every number below requires a Colab T4 run
+that has not happened yet. Nothing here is estimated or reproduced from the papers.
+
+| Result | Status |
+| --- | --- |
+| Distributional equivalence (TV vs noise floor) | TODO — Phase 3 |
+| Headline theory-vs-measured speedup plot | TODO — Phase 6 |
+| Gamma sweep | TODO — Phase 5 |
+| Batch-size curve | TODO — Phase 5 |
+| Measured α per domain | TODO — Phase 5 |
+| Measured c | TODO — Phase 4 |
+
+---
+
+## Hardware and reproduction
+
+Two machines, and the split is deliberate.
+
+| | Dev / correctness | Benchmark |
+| --- | --- | --- |
+| Machine | Apple M1 MacBook Air, 8GB | Google Colab free tier |
+| Accelerator | none used (CPU only) | NVIDIA T4 16GB |
+| Models | `gpt2` + `gpt2-large` (fp32) | `Qwen2.5-0.5B` + `Qwen2.5-3B` (fp16) |
+| Produces | correctness results | **every timing number** |
+
+The M1 Air is fanless and thermally throttles under sustained load, so **no latency
+number from it may enter this README**. That is enforced in code, not by
+discipline: `specdec/device.py` tags any non-CUDA run `"publishable": false` and
+prints a loud banner. The test suite runs on CPU and never touches MPS — MPS fp16
+has accumulation quirks that would make the chi-square test flake, and debugging a
+non-bug is the most expensive kind of debugging.
+
+```bash
+make venv && make install-mac   # python3.12 venv + pinned deps
+make test                       # correctness suite, CPU, ~5 min budget
+make test-fast                  # analytic tests only, no weights needed
+```
+
+Dependencies are split: `requirements-base.txt` pins everything except torch and
+installs identically on both machines; `requirements-mac.txt` adds the local torch
+wheel. Colab uses its runtime's preinstalled torch — reproducibility there comes
+from pinning the *runtime image*, with the resolved torch version recorded into
+every results JSON rather than pinned.
+
+---
+
+## Repo layout
+
+```
+specdec/
+  device.py       device/dtype resolution, sync(), publishability interlock
+  sampling.py     the transform + accept/reject/residual as PURE functions
+  cache.py        KV cache wrapper: crop/rollback + the invariant assertion
+  models.py       loading + the tokenizer-compatibility assertion
+  baseline.py     vanilla autoregressive decoding, explicit KV cache
+  speculative.py  the core algorithm                        [Phase 2]
+  metrics.py      acceptance rate, accepted length, latency [Phase 4]
+  theory.py       closed-form expected tokens + speedup     [Phase 6]
+configs/          model pairs as YAML; nothing hardcoded
+tests/            correctness suite
+results/          committed raw JSON + generated PNGs
+```
+
+Two design choices worth naming:
+
+**`sampling.py` is pure.** The transform, the acceptance ratio, and the residual
+are functions of probability vectors with no model, cache, or global state
+attached. This is what lets the correctness suite check the algebra in closed form
+with no weights loaded, and run 20k Monte Carlo trials against cached logits
+without a forward pass per trial. Burying these inside the decoding loop would make
+those tests impossible.
+
+**The cache invariant is `cache_len == seq_len - 1`.** Asserted at the top of every
+iteration under `--strict`. The baseline primes on `prompt[:-1]` and then feeds one
+token per step specifically so this invariant holds uniformly and carries over
+unchanged to speculative decoding, where the target is fed
+`[last_committed_token, x̃_1..x̃_γ]`.
+
+---
+
+## Limitations
+
+**TODO** — to be written honestly once there are results to be honest about.
+
+---
+
+## References
+
+- Leviathan, Kalman & Matias (2023). *Fast Inference from Transformers via
+  Speculative Decoding*. ICML 2023. arXiv:2211.17192.
+- Chen, Borgeaud, Irving, Lespiau, Sifre & Jumper (2023). *Accelerating Large
+  Language Model Decoding with Speculative Sampling*. arXiv:2302.01318.

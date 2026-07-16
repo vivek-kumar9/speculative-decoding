@@ -1,0 +1,170 @@
+"""Sampling transforms and the speculative accept/reject primitives.
+
+Notation
+--------
+This project follows **Leviathan et al. (2023)** throughout:
+
+    p  = TARGET model distribution   (the one we must reproduce exactly)
+    q  = DRAFT  model distribution   (the cheap proposal)
+
+Chen et al. (2023) use the *opposite* convention (their ``q`` is the target and
+their ``p`` is the draft). Both papers describe the same algorithm. Mixing the two
+conventions inverts the acceptance ratio, which still produces fluent-looking text
+while silently sampling from the wrong distribution -- so the convention is stated
+here once and never re-derived.
+
+A prime (``p_prime``, ``q_prime``) denotes a distribution *after* the sampling
+transform. The acceptance test is defined on the post-transform distributions
+p' and q', never on raw logits and never on a mix of the two. See
+:func:`apply_sampling_transform`.
+
+Purity
+------
+Every function below is a pure function of probability vectors (or logits) and
+carries no model, no cache and no global state. This is deliberate and load
+bearing: it is what allows the correctness suite to verify the algebra of the
+rejection rule against closed-form answers with no model loaded at all
+(``tests/test_sampling.py`` Tier 0), and to run 20k Monte Carlo trials against
+cached logits without re-running a forward pass per trial (Tier 1). If these
+primitives were buried inside the decoding loop, neither test could exist.
+"""
+
+from __future__ import annotations
+
+import torch
+
+# Probability mass below which we treat a distribution entry as exactly zero.
+# Guards the p'/q' ratio against dividing by a denormal that only exists because
+# of float error in a softmax.
+_EPS = 1e-10
+
+
+def apply_sampling_transform(
+    logits: torch.Tensor,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    top_p: float | None = None,
+) -> torch.Tensor:
+    """Map raw logits to a normalised probability vector.
+
+    This is *the* transform. Both the draft and the target must be pushed through
+    this same function before the acceptance test compares them. Applying a
+    filter to one side but not the other (the classic bug: comparing raw p
+    against a top-p-filtered q) breaks the equivalence guarantee while still
+    producing plausible text.
+
+    Order is temperature -> top-k -> top-p, matching the convention that
+    truncation operates on the temperature-scaled distribution.
+
+    Args:
+        logits: ``(..., vocab)`` raw model logits.
+        temperature: softmax temperature. ``0`` means greedy and yields a one-hot
+            vector -- see the note on greedy degeneracy below.
+        top_k: keep only the ``k`` highest-probability tokens, or None.
+        top_p: keep the smallest prefix of tokens whose cumulative probability
+            reaches ``top_p`` (nucleus sampling), or None.
+
+    Returns:
+        ``(..., vocab)`` probabilities summing to 1 along the last dim.
+
+    Greedy degeneracy:
+        At ``temperature == 0`` this returns a one-hot vector on the argmax. That
+        is not a special case bolted on for convenience -- it is what makes the
+        general speculative rule collapse to the correct greedy rule. With p' and
+        q' both one-hot, ``min(1, p'(x)/q'(x))`` is 1 exactly when the draft's
+        argmax equals the target's argmax and 0 otherwise, and the residual
+        ``norm(max(0, p' - q'))`` collapses to a one-hot on the target's argmax.
+        So greedy speculative decoding provably emits the target's greedy
+        sequence, with no branch in the decoding loop.
+    """
+    if temperature < 0:
+        raise ValueError(f"temperature must be >= 0, got {temperature}")
+    if top_k is not None and top_k <= 0:
+        raise ValueError(f"top_k must be >= 1 or None, got {top_k}")
+    if top_p is not None and not (0.0 < top_p <= 1.0):
+        raise ValueError(f"top_p must be in (0, 1] or None, got {top_p}")
+
+    logits = logits.float()
+
+    # Greedy: one-hot on argmax. Ties break to the lowest index, matching
+    # torch.argmax, so this stays bit-for-bit consistent with the baseline.
+    if temperature == 0:
+        probs = torch.zeros_like(logits)
+        probs.scatter_(-1, logits.argmax(dim=-1, keepdim=True), 1.0)
+        return probs
+
+    logits = logits / temperature
+
+    if top_k is not None:
+        k = min(top_k, logits.shape[-1])
+        kth = logits.topk(k, dim=-1).values[..., -1:]
+        logits = logits.masked_fill(logits < kth, float("-inf"))
+
+    if top_p is not None and top_p < 1.0:
+        sorted_logits, sorted_idx = logits.sort(dim=-1, descending=True)
+        cumulative = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
+        # Keep every token up to and including the one that crosses top_p, so the
+        # kept set always has mass >= top_p and is never empty.
+        drop_sorted = cumulative - sorted_logits.softmax(dim=-1) >= top_p
+        drop = drop_sorted.scatter(-1, sorted_idx, drop_sorted)
+        logits = logits.masked_fill(drop, float("-inf"))
+
+    return logits.softmax(dim=-1)
+
+
+def acceptance_prob(p_prime: torch.Tensor, q_prime: torch.Tensor) -> torch.Tensor:
+    """Per-token acceptance probability ``min(1, p'(x) / q'(x))``.
+
+    Leviathan Algorithm 1 accepts draft token x_i when ``r_i <= p_i(x)/q_i(x)``
+    for ``r_i ~ U(0,1)``; since r is uniform on (0,1) the ``min(1, .)`` is
+    implicit there but we make it explicit so this function returns a genuine
+    probability that the tests can integrate against.
+
+    Where ``q'(x) == 0`` the draft cannot have proposed x, so the ratio is
+    undefined; we return 1.0 for those entries. That choice is unreachable in the
+    decoding loop (a token with zero draft mass is never sampled from the draft)
+    but keeps the function total, which matters for the analytic tests.
+    """
+    ratio = p_prime / q_prime.clamp_min(_EPS)
+    ratio = torch.where(q_prime > _EPS, ratio, torch.ones_like(ratio))
+    return ratio.clamp(max=1.0)
+
+
+def residual_probs(p_prime: torch.Tensor, q_prime: torch.Tensor) -> torch.Tensor:
+    """The adjusted distribution ``norm(max(0, p' - q'))`` sampled on rejection.
+
+    This is Leviathan's ``p'(x) <- norm(max(0, p_{n+1}(x) - q_{n+1}(x)))`` and
+    Chen's ``(q(x) - p(x))_+``. Sampling the correction from *this* rather than
+    from p' is what makes the overall emission exactly p'.
+
+    The normalising constant is ``1 - beta`` where beta is the acceptance rate at
+    this position (Leviathan, proof of Theorem 1). When the two distributions are
+    identical the residual is all-zero and the constant is 0; that state is
+    unreachable on rejection (rejection implies they differ somewhere), but we
+    fall back to p' rather than emit NaNs so the function stays total.
+    """
+    residual = (p_prime - q_prime).clamp_min(0.0)
+    total = residual.sum(dim=-1, keepdim=True)
+    return torch.where(total > _EPS, residual / total.clamp_min(_EPS), p_prime)
+
+
+def sample_from_probs(
+    probs: torch.Tensor, generator: torch.Generator | None = None
+) -> torch.Tensor:
+    """Draw one token index per row from a normalised probability vector.
+
+    Returns shape ``(...,)`` -- the trailing vocab dim is consumed.
+    """
+    flat = probs.reshape(-1, probs.shape[-1])
+    drawn = torch.multinomial(flat, num_samples=1, generator=generator)
+    return drawn.reshape(probs.shape[:-1])
+
+
+def acceptance_rate(p_prime: torch.Tensor, q_prime: torch.Tensor) -> torch.Tensor:
+    """The exact acceptance rate ``beta = sum_x min(p'(x), q'(x))``.
+
+    Leviathan Corollary 3.6: ``alpha = E(min(p, q))``, i.e. beta is one minus the
+    total variation distance between p' and q'. Computed in closed form here, so
+    the benchmark's *measured* alpha has something exact to be checked against.
+    """
+    return torch.minimum(p_prime, q_prime).sum(dim=-1)

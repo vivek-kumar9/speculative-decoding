@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "specdec"
+version = "0.1.0"
+description = "Speculative decoding for LLM inference acceleration: a from-scratch, measured implementation."
+requires-python = ">=3.12"
+
+[tool.setuptools]
+packages = ["specdec"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# -ra surfaces the reason for every xfail/skip, so a negative control that
+# silently stopped running is visible rather than quietly absent.
+addopts = "-ra --strict-markers"
+markers = [
+    "needs_model: requires downloaded model weights (excluded by `make test-fast`)",
+    "slow: takes more than a few seconds",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

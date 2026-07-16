@@ -1,0 +1,13 @@
+# Benchmark config. Colab free tier, NVIDIA T4 16GB. TIMING NUMBERS COME FROM HERE.
+#
+# ~7GB total in fp16, leaving headroom for the KV cache at batch 8. A 7B target
+# would be ~14GB and OOMs on a T4 once the cache grows.
+name: bench-t4
+draft_model: Qwen/Qwen2.5-0.5B-Instruct
+target_model: Qwen/Qwen2.5-3B-Instruct
+dtype: fp16
+device: cuda
+seed: 1234
+notes: >
+  Benchmark pair for the T4. Ungated. Every timing number in the README comes
+  from this config. NOT YET RUN -- see results/ for what has actually executed.
