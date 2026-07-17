@@ -107,6 +107,18 @@ about the algorithm's structure, so it is not cited as evidence here. The capped
 geometric structure is only a real claim at γ≥2, and is tested at γ∈{3,4,6} where
 `E = 1+α+α²+…+α^γ`.
 
+**α is accepted/evaluated, not accepted/proposed.** Def. 3.1 makes β a *per-position
+conditional* acceptance probability, so only positions actually put through the
+acceptance test belong in the denominator. The loop breaks at the first rejection,
+so tokens drafted after it were generated (they cost forward passes) but never
+tested. Counting them biases α low — measured bias on the dev pair: 0.000 at γ=1,
+rising to 0.258 at γ=6. Feeding the wrong ratio into Eq. 1 predicts 2.52 tokens/iter
+at γ=6 against 4.57 measured, and non-monotonically *falls* from γ=4 to γ=6. The
+tell is that α should be roughly γ-independent (a property of the pair and the task);
+measured α is 0.91/0.87/0.89/0.87 across γ∈{1,2,4,6}, while accepted/proposed slides
+0.91→0.62. Both are reported: the wasted-work ratio is `draft_efficiency`, and it is
+what makes the speedup curve hump over.
+
 Eq. 1 also assumes per-position acceptance is i.i.d., which real prefixes violate —
 acceptance is autocorrelated, because predictable text stays predictable for several
 tokens running. So `tests/test_theory.py` synthesises the i.i.d. condition exactly
@@ -125,6 +137,7 @@ that has not happened yet. Nothing here is estimated or reproduced from the pape
 | Result | Status |
 | --- | --- |
 | Eq. 1 geometric structure, γ∈{3,4,6}, synthetic i.i.d. | ✅ matches within 4×SE (CPU, no timing) |
+| Greedy parity gate, 12 prompts × 256 tok, γ∈{1,4} | ✅ 0 divergences (α=0.956 / 0.877) |
 | Distributional equivalence (TV vs noise floor) | TODO — Phase 3 |
 | Headline theory-vs-measured speedup plot | TODO — Phase 6 |
 | Gamma sweep | TODO — Phase 5 |
@@ -142,7 +155,7 @@ Two machines, and the split is deliberate.
 | --- | --- | --- |
 | Machine | Apple M1 MacBook Air, 8GB | Google Colab free tier |
 | Accelerator | none used (CPU only) | NVIDIA T4 16GB |
-| Models | `gpt2` + `gpt2-medium` (fp32) | `Qwen2.5-0.5B` + `Qwen2.5-3B` (fp16) |
+| Models | `distilgpt2` + `gpt2` (fp32) | `Qwen2.5-0.5B` + `Qwen2.5-3B` (fp16) |
 | Produces | correctness results | **every timing number** |
 
 The M1 Air is fanless and thermally throttles under sustained load, so **no latency

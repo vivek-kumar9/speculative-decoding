@@ -28,8 +28,8 @@ from specdec.models import (
 
 def test_load_dev_config() -> None:
     cfg = load_config("dev")
-    assert cfg.draft_model == "gpt2"
-    assert cfg.target_model == "gpt2-medium"
+    assert cfg.draft_model == "distilgpt2"
+    assert cfg.target_model == "gpt2"
     assert cfg.dtype == "fp32"
     assert cfg.device == "cpu", "the test suite must never touch MPS"
 

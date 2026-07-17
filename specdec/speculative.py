@@ -51,15 +51,34 @@ from .sampling import (
 class SpecStats:
     """Per-run acceptance bookkeeping.
 
-    ``alpha`` is defined exactly as the paper's estimator: accepted draft tokens
-    over *proposed* draft tokens. Note the denominator counts every token the
-    draft proposed, including those after a rejection that were discarded unread --
-    those are the wasted work that makes large gamma stop paying.
+    Two different ratios live here, and conflating them corrupts the theory
+    comparison. Keeping both, named apart, is deliberate.
+
+    ``acceptance_rate`` (the paper's alpha) is accepted over **evaluated**.
+    Leviathan Def. 3.1 defines beta as "the probability of accepting
+    x_t ~ q(x_t|x<t)" -- a *per-position conditional* probability, with
+    ``alpha = E(beta)``. Only positions actually put through the acceptance test
+    belong in that estimate. Since the loop breaks at the first rejection, an
+    iteration evaluates ``n_accepted`` positions plus the one that got rejected,
+    and no more.
+
+    ``draft_efficiency`` is accepted over **proposed**, where proposed counts all
+    gamma tokens the draft generated. Every one of them cost a forward pass, so
+    this is the right measure of how much draft compute was wasted -- and it is
+    the quantity that falls as gamma grows and makes the speedup curve hump over.
+
+    They coincide at gamma=1 and diverge increasingly with gamma, because the
+    tokens drafted after a rejection are never tested. Feeding draft_efficiency
+    into Eq. 1 would bias alpha low, understate the predicted speedup, and invite
+    an invented explanation ("kernel overhead") for a gap that is really an
+    estimator bug.
     """
 
     iterations: int = 0
     proposed: int = 0
+    evaluated: int = 0
     accepted: int = 0
+    rejections: int = 0
     emitted: int = 0
     accepted_lengths: list[int] = field(default_factory=list)
     draft_forward_passes: int = 0
@@ -67,7 +86,12 @@ class SpecStats:
 
     @property
     def acceptance_rate(self) -> float:
-        """alpha = accepted / proposed."""
+        """The paper's alpha: accepted / evaluated. This is what Eq. 1 takes."""
+        return self.accepted / self.evaluated if self.evaluated else float("nan")
+
+    @property
+    def draft_efficiency(self) -> float:
+        """accepted / proposed: the fraction of draft compute that was not wasted."""
         return self.accepted / self.proposed if self.proposed else float("nan")
 
     @property
@@ -80,9 +104,12 @@ class SpecStats:
         return {
             "iterations": self.iterations,
             "proposed_draft_tokens": self.proposed,
+            "evaluated_draft_tokens": self.evaluated,
             "accepted_draft_tokens": self.accepted,
+            "rejections": self.rejections,
             "emitted_tokens": self.emitted,
             "acceptance_rate_alpha": self.acceptance_rate,
+            "draft_efficiency": self.draft_efficiency,
             "mean_accepted_length": self.mean_accepted_length,
             "accepted_length_histogram": _histogram(self.accepted_lengths),
             "draft_forward_passes": self.draft_forward_passes,
@@ -235,8 +262,19 @@ def generate_speculative(
             else:
                 break
 
+        # All this_gamma tokens were generated and cost draft forward passes, so
+        # all of them count as proposed. But only the accepted ones plus (if there
+        # was one) the single rejected one were actually put through the acceptance
+        # test -- the loop breaks at the first rejection, so anything after it was
+        # never tested and must not sit in alpha's denominator. See SpecStats.
+        rejected_here = 1 if n_accepted < this_gamma else 0
         stats.proposed += this_gamma
         stats.accepted += n_accepted
+        stats.rejections += rejected_here
+        # Exactly the positions that faced the acceptance test: the accepted ones,
+        # plus at most one rejection (the loop breaks there). Hence the invariant
+        # evaluated == accepted + rejections, which the tests assert directly.
+        stats.evaluated += n_accepted + rejected_here
 
         # ---------------- 4. Correction or bonus ----------------
         # Leviathan Algorithm 1 unifies these: take p'_{n+1}, replace it with the
