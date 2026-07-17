@@ -1,0 +1,35 @@
+
+=== gamma=4  measured alpha=0.6677  iterations=397 ===
+ emit k  observed  geometric   excess
+      1    0.3275     0.3323  -0.0048
+      2    0.2544     0.2219  +0.0325
+      3    0.1285     0.1481  -0.0197
+      4    0.0907     0.0989  -0.0082
+      5    0.1990     0.1988  +0.0002
+  mean: obs 2.5793 vs geom 2.6101  (diff -0.0308)
+  var : obs 2.2739 vs geom 2.2930  (ratio 0.992)
+
+=== gamma=6  measured alpha=0.6785  iterations=357 ===
+ emit k  observed  geometric   excess
+      1    0.3025     0.3215  -0.0190
+      2    0.2549     0.2182  +0.0368
+      3    0.1373     0.1480  -0.0108
+      4    0.1092     0.1004  +0.0088
+      5    0.0588     0.0681  -0.0093
+      6    0.0476     0.0462  +0.0014
+      7    0.0896     0.0975  -0.0079
+  mean: obs 2.8683 vs geom 2.9043  (diff -0.0359)
+  var : obs 3.6549 vs geom 3.8446  (ratio 0.951)
+DONE
+
+Provenance: dev pair (distilgpt2 -> gpt2, fp32, sdpa, CPU), 8 prompts x 128 tokens,
+temperature=1.0, M1 MacBook Air. "publishable": false -- contains NO timing; the
+columns are probabilities and counts, which are hardware-independent.
+
+READ THIS BEFORE CITING: this does NOT show over-dispersion, and it does not
+refute it either. n~400 iterations gives SE(var ratio) ~ sqrt(2/n) ~ 7%, so ratios
+of 0.992 and 0.951 are both statistically indistinguishable from 1.0. The
+comparison lacks power below ~10%. Additionally the dev pair is DISTILLED
+(distilgpt2 from gpt2), so it is unusually well-aligned by construction and is the
+least likely pair to show autocorrelation effects. The real question is Qwen at
+benchmark scale, with far more iterations -- Phase 6.

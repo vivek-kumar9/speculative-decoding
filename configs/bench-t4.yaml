@@ -8,6 +8,12 @@ target_model: Qwen/Qwen2.5-3B-Instruct
 dtype: fp16
 device: cuda
 seed: 1234
+# Explicit, never the library default: eager vs sdpa materially changes tokens/sec,
+# and transformers picks the default from what happens to be installed -- so an
+# unrecorded default can move between two runs of the same benchmark. The resolved
+# value is asserted at load and recorded into every results JSON.
+# Not flash_attention_2: the T4 is Turing (SM 7.5); FA2 needs Ampere (SM 8.0+).
+attn_implementation: sdpa
 notes: >
   Benchmark pair for the T4. Ungated. Every timing number in the README comes
   from this config. NOT YET RUN -- see results/ for what has actually executed.

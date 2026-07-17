@@ -177,6 +177,46 @@ wheel. Colab uses its runtime's preinstalled torch — reproducibility there com
 from pinning the *runtime image*, with the resolved torch version recorded into
 every results JSON rather than pinned.
 
+### Benchmark machine: verified environment
+
+Every fact below was printed by a cell on the actual runtime, not assumed.
+
+| | |
+| --- | --- |
+| Colab runtime tag | `release-colab-external-images_20260715-060047_RC00` |
+| GPU | NVIDIA T4 (Turing, SM 7.5) |
+| torch | `2.11.0+cu128`, CUDA 12.8 — **unchanged by our install** |
+| python | 3.12.13 |
+| transformers preinstalled | **5.13.1** |
+| transformers pinned by us | **4.57.6** |
+| huggingface-hub after install | 0.36.2 |
+
+**The pin is a two-major-version downgrade per session, not a no-op.** Colab ships
+transformers 5.13.1; we install 4.57.6, whose cache API (`DynamicCache.crop`) this
+project depends on. Verified on the T4: `crop` truncates 12→8 and the
+crop-then-replay logits are **bit-identical** to a cache that never saw the
+rejected tokens (`max_abs_diff = 0.0`). torch is untouched: `2.11.0+cu128` before
+and after.
+
+Installing 4.57.6 downgrades `huggingface-hub` to **0.36.2** and breaks `gradio`.
+The gradio breakage is harmless — nothing in this repo imports it. The hub
+downgrade is a convergence rather than a cost: 0.36.2 is exactly what the Mac
+resolved, so both machines agree on it.
+
+**The bootstrap must restart the runtime after installing.** A notebook keeps the
+already-imported module in `sys.modules`, so a later `import transformers` silently
+returns 5.13.1 even though 4.57.6 is on disk. The validation cell only passed
+because it ran the check in a *fresh subprocess*. The real bootstrap therefore
+installs, restarts, and then **asserts** `transformers.__version__ == "4.57.6"`
+before any model loads — a hard failure, not a warning.
+
+**Attention implementation is pinned, not defaulted.** `attn_implementation="sdpa"`
+is requested in the config, asserted after load, and recorded in every results
+JSON. eager vs sdpa materially changes tokens/sec, and transformers picks the
+default from what happens to be installed — so an unrecorded default can shift
+between two runs of the "same" benchmark. `flash_attention_2` is rejected outright:
+the T4 is Turing and FA2 needs Ampere or newer.
+
 ---
 
 ## Repo layout

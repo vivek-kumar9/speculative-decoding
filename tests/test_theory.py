@@ -200,6 +200,80 @@ def test_geometric_structure_matches_eq1(alpha: float, gamma: int) -> None:
     )
 
 
+# --------------------------------------------------------------------------
+# The accepted-length DISTRIBUTION, not just its mean
+# --------------------------------------------------------------------------
+#
+# Eq. 1 is only the mean of a truncated geometric. A mean can agree while the
+# distribution is the wrong shape, so Phase 6 compares the full histogram.
+
+
+@pytest.mark.parametrize("gamma", [1, 3, 4, 6])
+@pytest.mark.parametrize("alpha", [0.0, 0.5, 0.7, 0.9, 1.0])
+def test_accepted_length_pmf_is_a_distribution(alpha: float, gamma: int) -> None:
+    from specdec.theory import accepted_length_pmf
+
+    pmf = accepted_length_pmf(alpha, gamma)
+    assert len(pmf) == gamma + 1
+    assert all(p >= 0 for p in pmf)
+    assert sum(pmf) == pytest.approx(1.0, abs=1e-9)
+
+
+@pytest.mark.parametrize("gamma", [1, 3, 4, 6])
+@pytest.mark.parametrize("alpha", [0.3, 0.5, 0.7, 0.9])
+def test_pmf_mean_reproduces_eq1(alpha: float, gamma: int) -> None:
+    """The pmf's mean must BE Eq. 1 -- otherwise they describe different models."""
+    from specdec.theory import accepted_length_dispersion
+
+    mean, _ = accepted_length_dispersion(alpha, gamma)
+    assert mean == pytest.approx(expected_tokens_per_iteration(alpha, gamma), rel=1e-9)
+
+
+@pytest.mark.parametrize("gamma", [3, 4, 6])
+@pytest.mark.parametrize("alpha", [0.5, 0.7, 0.9])
+def test_simulated_histogram_matches_predicted_pmf(alpha: float, gamma: int) -> None:
+    """Under genuine i.i.d. acceptance, the measured histogram IS the pmf.
+
+    This is the Phase 6 comparison, run under conditions where it must hold. On
+    real text it will not, and the shape of the disagreement (over-dispersion) is
+    the finding -- but the machinery has to be right first, or a real-model
+    mismatch could not be attributed to the assumption rather than to a bug here.
+    """
+    from specdec.theory import accepted_length_pmf
+
+    n = 40_000
+    tokens = _simulate_accepted_tokens(alpha, gamma, n, seed=11)
+    predicted = accepted_length_pmf(alpha, gamma)
+
+    for k, p_pred in enumerate(predicted):
+        measured = (tokens == k + 1).float().mean().item()
+        # Binomial standard error for this bin.
+        se = math.sqrt(max(p_pred * (1 - p_pred), 1e-12) / n)
+        assert abs(measured - p_pred) < 5 * se, (
+            f"alpha={alpha} gamma={gamma}: P(emit {k+1}) measured {measured:.4f} "
+            f"vs predicted {p_pred:.4f} (5*SE={5*se:.4f})"
+        )
+
+
+@pytest.mark.parametrize("gamma", [3, 6])
+def test_variance_is_available_for_the_overdispersion_argument(gamma: int) -> None:
+    """Variance under i.i.d. is what over-dispersion is measured against.
+
+    Autocorrelated acceptance should show a measured variance ABOVE this at a
+    matching mean. Under synthetic i.i.d. it must match, which is what makes the
+    real-model excess interpretable.
+    """
+    from specdec.theory import accepted_length_dispersion
+
+    alpha = 0.7
+    n = 40_000
+    _, var_pred = accepted_length_dispersion(alpha, gamma)
+    tokens = _simulate_accepted_tokens(alpha, gamma, n, seed=13)
+    var_meas = tokens.float().var(unbiased=True).item()
+    # Variance-of-variance is heavier-tailed than the mean's, so allow 8%.
+    assert var_meas == pytest.approx(var_pred, rel=0.08)
+
+
 def test_empirical_acceptance_rate_matches_construction() -> None:
     """The synthetic pair really does have the alpha we claim.
 

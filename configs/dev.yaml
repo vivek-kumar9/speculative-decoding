@@ -51,6 +51,12 @@ target_model: gpt2       # 124M
 dtype: fp32
 device: cpu
 seed: 1234
+# Explicit, never the library default: eager vs sdpa materially changes tokens/sec,
+# and transformers picks the default from what happens to be installed -- so an
+# unrecorded default can move between two runs of the same benchmark. The resolved
+# value is asserted at load and recorded into every results JSON.
+# Not flash_attention_2: the T4 is Turing (SM 7.5); FA2 needs Ampere (SM 8.0+).
+attn_implementation: sdpa
 notes: >
   Dev/correctness pair, ~0.8GB total, ungated, identical tokenizer, measured
   alpha=0.638. NOT a benchmarking target: the M1 Air is fanless and thermally

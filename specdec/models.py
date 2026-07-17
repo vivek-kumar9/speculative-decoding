@@ -36,6 +36,7 @@ class PairConfig:
     dtype: str
     device: str
     seed: int
+    attn_implementation: str = "sdpa"
     notes: str = ""
     raw: dict[str, Any] | None = None
 
@@ -47,6 +48,7 @@ class PairConfig:
             "dtype": self.dtype,
             "device": self.device,
             "seed": self.seed,
+            "attn_implementation_requested": self.attn_implementation,
         }
 
 
@@ -81,6 +83,9 @@ def load_config(name_or_path: str) -> PairConfig:
         dtype=data.get("dtype", "auto"),
         device=data.get("device", "auto"),
         seed=int(data.get("seed", 1234)),
+        # Explicit default rather than letting transformers pick. See
+        # assert_attention_implementation for why this is not a detail.
+        attn_implementation=data.get("attn_implementation", "sdpa"),
         notes=data.get("notes", ""),
         raw=data,
     )
@@ -171,6 +176,51 @@ def assert_tokenizer_compatible(
     return info
 
 
+class AttentionImplementationError(AssertionError):
+    """Raised when the resolved attention kernel is wrong or unusable."""
+
+
+def assert_attention_implementation(
+    model: PreTrainedModel, requested: str, device: torch.device
+) -> str:
+    """Verify the attention kernel that actually got installed, and return it.
+
+    Why this is not a detail. The attention implementation is a first-class
+    experimental variable: eager and sdpa have materially different tokens/sec, so
+    an unrecorded default silently invalidates any comparison across sessions or
+    machines. Worse, the default is chosen by transformers based on what happens to
+    be installed, which means it can change under you between two runs of the
+    "same" benchmark. So it is requested explicitly, verified after load, and
+    recorded into every results JSON.
+
+    flash_attention_2 is rejected outright on this project's benchmark hardware:
+    the T4 is Turing (SM 7.5) and FA2 requires Ampere (SM 8.0) or newer. If it ever
+    resolved to FA2 here, it would either fail at runtime or -- worse -- indicate we
+    are not on the hardware we think we are.
+    """
+    resolved = getattr(model.config, "_attn_implementation", None)
+    if resolved is None:
+        raise AttentionImplementationError(
+            "could not read model.config._attn_implementation; the attention "
+            "kernel must be recorded, not assumed"
+        )
+
+    if resolved == "flash_attention_2":
+        raise AttentionImplementationError(
+            "attention resolved to flash_attention_2, which needs Ampere (SM 8.0+). "
+            "The benchmark target is a T4 (Turing, SM 7.5). Either the hardware is "
+            "not what this run assumes, or the request was overridden."
+        )
+
+    if resolved != requested:
+        raise AttentionImplementationError(
+            f"requested attn_implementation={requested!r} but the model resolved to "
+            f"{resolved!r}. An unrecorded substitution would make tokens/sec "
+            "incomparable across runs."
+        )
+    return resolved
+
+
 @dataclass
 class ModelPair:
     """A loaded draft/target pair sharing one tokenizer."""
@@ -205,10 +255,35 @@ def load_pair(config: PairConfig | str, device: str | None = None) -> ModelPair:
     draft_tok = AutoTokenizer.from_pretrained(cfg.draft_model)
     target_tok = AutoTokenizer.from_pretrained(cfg.target_model)
 
-    draft = AutoModelForCausalLM.from_pretrained(cfg.draft_model, dtype=dtype)
-    target = AutoModelForCausalLM.from_pretrained(cfg.target_model, dtype=dtype)
+    # Never rely on the default attention kernel: transformers picks it from what
+    # happens to be installed, so it can change between two runs of the "same"
+    # benchmark and silently move tokens/sec.
+    draft = AutoModelForCausalLM.from_pretrained(
+        cfg.draft_model, dtype=dtype, attn_implementation=cfg.attn_implementation
+    )
+    target = AutoModelForCausalLM.from_pretrained(
+        cfg.target_model, dtype=dtype, attn_implementation=cfg.attn_implementation
+    )
 
     compat = assert_tokenizer_compatible(draft_tok, target_tok, draft, target)
+    compat["attn_implementation_draft"] = assert_attention_implementation(
+        draft, cfg.attn_implementation, dev
+    )
+    compat["attn_implementation_target"] = assert_attention_implementation(
+        target, cfg.attn_implementation, dev
+    )
+
+    # GQA vs MHA changes the KV cache's head dimension, which is what crop()
+    # operates on. Recorded so a rollback result is traceable to the cache shape it
+    # was verified against, rather than assumed to transfer across architectures.
+    for role, m in (("draft", draft), ("target", target)):
+        n_heads = getattr(m.config, "num_attention_heads", None)
+        n_kv = getattr(m.config, "num_key_value_heads", n_heads)
+        compat[f"{role}_num_attention_heads"] = n_heads
+        compat[f"{role}_num_key_value_heads"] = n_kv
+        compat[f"{role}_attention_type"] = (
+            "MHA" if n_kv == n_heads else f"GQA(1:{n_heads // n_kv})"
+        )
 
     draft = draft.to(dev).eval()
     target = target.to(dev).eval()

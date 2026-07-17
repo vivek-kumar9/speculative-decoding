@@ -93,6 +93,52 @@ def improvement_possible(alpha: float, c: float) -> bool:
     return alpha > c
 
 
+def accepted_length_pmf(alpha: float, gamma: int) -> list[float]:
+    """The full distribution Eq. 1 is only the *mean* of.
+
+    Returns ``P(iteration emits k tokens)`` for k in 1..gamma+1, i.e. index i holds
+    the probability of emitting ``i + 1`` tokens.
+
+    Under the i.i.d. assumption the accepted count is a truncated geometric:
+
+        P(exactly j accepted) = alpha^j * (1 - alpha)   for j < gamma
+        P(all gamma accepted) = alpha^gamma             (the cap)
+
+    and an iteration always emits one more than it accepted -- the correction on a
+    rejection, or the bonus on a full accept.
+
+    Why this matters more than the mean. Eq. 1 rests on acceptance being i.i.d.,
+    which real text violates: acceptance is autocorrelated, because a predictable
+    stretch stays predictable for several tokens running. That shows up as
+    **over-dispersion** -- more full-accepts *and* more zero-accepts than geometric
+    predicts -- while the mean can still land close. Comparing only means would
+    therefore report agreement while the distribution is plainly the wrong shape,
+    and would leave the widening gap at larger gamma unexplained. Comparing the
+    histogram is what shows the mechanism.
+    """
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if gamma < 1:
+        raise ValueError(f"gamma must be >= 1, got {gamma}")
+
+    pmf = [alpha**j * (1.0 - alpha) for j in range(gamma)]
+    pmf.append(alpha**gamma)  # the cap absorbs the whole tail
+    return pmf
+
+
+def accepted_length_dispersion(alpha: float, gamma: int) -> tuple[float, float]:
+    """Mean and variance of emitted tokens per iteration under the i.i.d. model.
+
+    The variance is the quantity to compare against measurement when arguing
+    over-dispersion: a measured variance above this, at a matching mean, is the
+    signature of autocorrelated acceptance.
+    """
+    pmf = accepted_length_pmf(alpha, gamma)
+    mean = sum((k + 1) * p for k, p in enumerate(pmf))
+    var = sum(((k + 1) - mean) ** 2 * p for k, p in enumerate(pmf))
+    return mean, var
+
+
 @dataclass(frozen=True)
 class TheoryPoint:
     """A prediction, paired with the measurements it was derived from."""
