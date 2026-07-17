@@ -138,7 +138,9 @@ that has not happened yet. Nothing here is estimated or reproduced from the pape
 | --- | --- |
 | Eq. 1 geometric structure, γ∈{3,4,6}, synthetic i.i.d. | ✅ matches within 4×SE (CPU, no timing) |
 | Greedy parity gate, 12 prompts × 256 tok, γ∈{1,4} | ✅ 0 divergences (α=0.956 / 0.877) |
-| Distributional equivalence (TV vs noise floor) | TODO — Phase 3 |
+| Tier 1 equivalence: first-token vs exact p′, N=20k | ✅ chi-square median p=0.49 (null 0.5); broken variant p=5e-165 |
+| Tier 2 equivalence: joint law of first 3 tokens vs baseline | logic complete; full run pending a RAM-free machine or Colab (marked `slow`, not yet executed end-to-end) |
+| Distributional equivalence full write-up | Phase 3 in progress |
 | Headline theory-vs-measured speedup plot | TODO — Phase 6 |
 | Gamma sweep | TODO — Phase 5 |
 | Batch-size curve | TODO — Phase 5 |

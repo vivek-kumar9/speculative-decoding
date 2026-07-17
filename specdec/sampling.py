@@ -196,6 +196,22 @@ def sample_from_probs(
     return drawn.reshape(probs.shape[:-1])
 
 
+def sample_many(
+    probs: torch.Tensor, n: int, generator: torch.Generator | None = None
+) -> torch.Tensor:
+    """Draw ``n`` i.i.d. token indices from a SINGLE probability vector.
+
+    Use this instead of ``sample_from_probs(probs.expand(n, V))`` when the
+    distribution is fixed. Expanding materialises an ``(n, V)`` tensor -- 20k x 50k
+    floats is ~4GB -- and on a memory-starved machine that swaps for minutes.
+    ``torch.multinomial`` with ``replacement=True`` draws all n from the length-V
+    vector directly, in a few MB.
+    """
+    if probs.dim() != 1:
+        raise ValueError(f"sample_many expects a 1-D probability vector, got {tuple(probs.shape)}")
+    return torch.multinomial(probs, num_samples=n, replacement=True, generator=generator)
+
+
 def acceptance_rate(p_prime: torch.Tensor, q_prime: torch.Tensor) -> torch.Tensor:
     """The exact acceptance rate ``beta = sum_x min(p'(x), q'(x))``.
 
