@@ -4,9 +4,9 @@ A from-scratch implementation of speculative decoding, built to be measured rath
 than demoed. The decoding loop is written directly against an explicit KV cache —
 no `model.generate(assistant_model=...)`, no library speculative path.
 
-**Status: Phases 0–1 complete. No benchmark has been run yet, so this README
-contains no performance numbers. Every `TODO` below is a run that has not
-happened.**
+**Status: Phases 0–2 complete, pending review. No benchmark has been run yet, so
+this README contains no performance numbers. Every `TODO` below is a run that has
+not happened.**
 
 ---
 
@@ -100,6 +100,21 @@ speedup                 = (1 - α^(γ+1)) / ((1 - α)·(γc + 1))   [Leviathan T
 There is no closed form for the optimal γ; the paper finds it numerically, and so
 does `specdec/theory.py`. Improvement requires `α > c` (Corollary 3.9).
 
+**What Eq. 1 agreement is and isn't evidence for.** At γ=1 the formula degenerates
+to `1+α`, which also falls out of plain two-outcome arithmetic
+(`E = 2α + 1(1-α) = 1+α`). Reproducing it confirms token *accounting* and nothing
+about the algorithm's structure, so it is not cited as evidence here. The capped
+geometric structure is only a real claim at γ≥2, and is tested at γ∈{3,4,6} where
+`E = 1+α+α²+…+α^γ`.
+
+Eq. 1 also assumes per-position acceptance is i.i.d., which real prefixes violate —
+acceptance is autocorrelated, because predictable text stays predictable for several
+tokens running. So `tests/test_theory.py` synthesises the i.i.d. condition exactly
+(a p'/q' pair with known overlap α, resampled per position) rather than reading α
+off a language model: under those conditions any deviation is the implementation's
+fault, which is what makes it a test. Deviation on *real* models is a finding to
+explain, not a failure, and belongs in the benchmark.
+
 ---
 
 ## Results
@@ -109,6 +124,7 @@ that has not happened yet. Nothing here is estimated or reproduced from the pape
 
 | Result | Status |
 | --- | --- |
+| Eq. 1 geometric structure, γ∈{3,4,6}, synthetic i.i.d. | ✅ matches within 4×SE (CPU, no timing) |
 | Distributional equivalence (TV vs noise floor) | TODO — Phase 3 |
 | Headline theory-vs-measured speedup plot | TODO — Phase 6 |
 | Gamma sweep | TODO — Phase 5 |

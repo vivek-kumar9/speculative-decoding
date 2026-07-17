@@ -155,12 +155,17 @@ def generate_speculative(
             top_p=config.top_p,
         )
 
+    # How far behind the committed prefix the draft cache must be, right now. The
+    # decoder derives this from what it did last iteration and asserts equality --
+    # it is a declaration, not a tolerance. After priming, both caches are exact.
+    draft_lag = 0
+
     while stats.emitted < config.max_new_tokens:
         seq_len = seq.shape[1]
-        # The target is exact. The draft may lag by one -- and only one -- when the
-        # previous iteration accepted every token; see cache.crop_to_at_most.
-        target_cache.check(seq_len)
-        draft_cache.check(seq_len, allow_lag=1)
+        # The target is always exact. The draft's expected lag is declared below,
+        # at the point where the decoder decides it.
+        target_cache.check(seq_len, expect_lag=0)
+        draft_cache.check(seq_len, expect_lag=draft_lag)
 
         # Never draft further than the caller could use. An iteration emits up to
         # this_gamma + 1 tokens (accepted, plus the correction-or-bonus), so
@@ -269,6 +274,21 @@ def generate_speculative(
         # The draft is at most at keep, and exactly one short after a full accept,
         # because it never processed its own final proposal.
         draft_cache.crop_to_at_most(keep)
+
+        # Declare next iteration's expected draft lag from what just happened.
+        #
+        # After drafting, the draft cache holds (seq_len + this_gamma - 1): it ran
+        # forward over its own proposals except the last, whose logits nobody
+        # reads. If any token was rejected we crop it down to the committed prefix,
+        # so the lag is 0. If every token was accepted, the committed prefix
+        # reaches one position PAST the draft cache, so no crop happens and the
+        # lag is exactly 1 -- the draft re-syncs on its next forward by feeding two
+        # tokens instead of one, which is still a single pass and therefore free.
+        #
+        # Truncation to the token budget shortens the committed prefix, which
+        # closes the gap again, so a truncated iteration leaves no lag.
+        truncated = len(committed) < n_accepted + 1
+        draft_lag = 1 if (n_accepted == this_gamma and not truncated) else 0
 
         # ---------------- EOS ----------------
         # Checked over the committed tokens only. A draft token after an EOS is

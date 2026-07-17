@@ -1,20 +1,29 @@
 """Phase 2 hard gate: speculative greedy == baseline greedy, token for token.
 
-This is pass/fail, not a tolerance. At ``temperature=0`` the sampling transform
-makes p' and q' one-hot, so the general acceptance rule
-``r < min(1, p'(x)/q'(x))`` becomes 1 exactly when the draft's argmax equals the
-target's argmax and 0 otherwise, and the residual ``norm(max(0, p'-q'))`` collapses
-to a one-hot on the target's argmax. Greedy speculative decoding therefore
-*provably* emits the target's greedy sequence.
+Pass/fail, not a tolerance. At ``temperature=0`` the transform makes p' and q'
+one-hot, so ``r < min(1, p'(x)/q'(x))`` is 1 exactly when the draft's argmax equals
+the target's argmax and 0 otherwise, and the residual collapses to a one-hot on the
+target's argmax. Greedy speculative decoding therefore *provably* emits the
+target's greedy sequence. This test exists to check that the property falls out of
+the **general code path** -- there is no ``if temperature == 0`` branch in the
+decoder, and if someone adds one, or breaks the transform, or mis-crops the cache,
+this is what notices.
 
-The point of testing it is that this must fall out of the **general code path**.
-There is no ``if temperature == 0`` branch in the decoder. If someone later adds
-one, or breaks the transform, or mis-crops the cache, this test is what notices --
-and it notices deterministically, with no distributional argument required.
+Few prompts, long sequences -- and why
+--------------------------------------
+Greedy parity is *deterministic*, so extra prompts buy no statistical power. They
+buy code-path coverage only, and ScriptedDraft (tests/test_speculative.py) already
+covers every rollback path exhaustively and by construction. What a real-model gate
+uniquely adds is what a stub cannot fake:
 
-Run across ~50 prompts and both gamma values, against a real draft (gpt2) and a
-real target (gpt2-medium), so the draft genuinely disagrees and the rejection and
-rollback paths really execute.
+  1. **Long-sequence cache drift.** An off-by-one that survives 32 tokens may still
+     corrupt 256. Drift compounds with length, not with prompt count.
+  2. **Realistic alpha patterns.** Real agree/disagree runs -- streaks of easy
+     tokens, clusters of hard ones -- rather than a scripted schedule.
+
+So this trades count for length: 12 prompts (3 per domain) x 256 tokens catches
+more drift than 50 x 32 at similar cost. Lives in ``make test-slow``; the fast
+suite's coverage comes from the stub tests.
 """
 
 from __future__ import annotations
@@ -26,75 +35,35 @@ from specdec.baseline import DecodeConfig, generate_baseline
 from specdec.models import load_config
 from specdec.speculative import generate_speculative
 
-# ~50 prompts spanning the four benchmark domains. Variety matters: acceptance
-# rate swings sharply by domain, so a single-domain set would exercise a narrow
-# band of accepted-length behaviour and miss whole rollback regimes.
+# 12 prompts, 3 per domain. Acceptance rate swings sharply by domain, so a
+# single-domain set would exercise a narrow band of accepted-length behaviour and
+# miss whole rollback regimes. Each is open-ended enough to sustain 256 tokens
+# without collapsing into immediate EOS.
 PROMPTS = [
     # prose
-    "The capital of France is",
-    "Once upon a time, in a village at the edge of",
-    "She opened the door and found",
-    "The history of the Roman Empire began",
-    "In a hole in the ground there lived a hobbit",
-    "It was the best of times, it was",
-    "The old man sat by the window and",
-    "Autumn arrived early that year, and the leaves",
-    "He had never seen the ocean before, so",
-    "The letter arrived on a Tuesday morning",
-    "Rain fell steadily on the empty street",
-    "The museum closed at five, but",
-    "Her grandmother had always said that",
-    "The train pulled into the station and",
+    "In a hole in the ground there lived a hobbit. Not a nasty, dirty, wet hole",
+    "The history of the Roman Empire began with a small settlement on the Tiber, and",
+    "She opened the door and found, to her considerable surprise,",
     # code
-    "def fibonacci(n):",
-    "import numpy as np\n\ndef softmax(x):",
-    "class Node:\n    def __init__(self",
-    "for i in range(10):\n    print(",
-    "SELECT * FROM users WHERE",
-    "function quickSort(arr) {",
-    "const handler = async (req, res) => {",
-    "public static void main(String[] args) {",
-    "try:\n    result = compute()\nexcept",
-    "# This function returns the sum of\ndef total(",
-    "if __name__ == '__main__':",
-    "git commit -m",
-    "x = [i**2 for i in",
+    "import numpy as np\n\ndef softmax(x):\n    \"\"\"Numerically stable softmax.\"\"\"\n",
+    "class BinaryTree:\n    def __init__(self, value):\n",
+    "def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n",
     # math / reasoning
-    "Q: What is 17 times 4?\nA:",
-    "If a train travels 60 miles in 2 hours, its speed is",
-    "The derivative of x^2 with respect to x is",
-    "Solve for x: 2x + 5 = 13. First,",
-    "The sum of the first 10 positive integers is",
-    "A triangle has angles 30, 60, and",
-    "Q: If all cats are mammals and all mammals are animals, then",
-    "The probability of flipping two heads in a row is",
-    "To find the area of a circle you",
-    "17 is a prime number because",
-    "The square root of 144 equals",
-    "Step 1: identify the variables. Step 2:",
+    "Q: What is 17 times 4?\nA: Let me work through this step by step.\n",
+    "To find the area of a circle, we start with the radius. The formula is",
+    "If a train travels 60 miles in 2 hours, then its average speed is",
     # chat / dialogue
-    "User: Hello, how are you?\nAssistant:",
-    "Q: What's the weather like?\nA:",
-    "Hi there! I was wondering if you could help me",
-    "Thanks for your help. One more question:",
-    "Can you explain what machine learning is?",
-    "I'm looking for a book recommendation.",
-    "What time does the store open?",
-    "Sorry, I didn't catch that. Could you",
-    "Sure, I'd be happy to help with",
-    "Let me know if you need anything else, and",
-    "That's a great question. The short answer is",
-    "To be or not to be, that is",
+    "User: Can you explain what machine learning is?\nAssistant: Certainly.",
+    "Q: What's the best way to learn a new language?\nA:",
+    "Hi there! I was wondering if you could help me understand",
 ]
+
+MAX_NEW = 256  # long enough for cache drift to compound and show itself
 
 
 @pytest.fixture(scope="module")
 def pair():
-    """The real dev pair: gpt2 drafting for gpt2-medium.
-
-    A real, genuinely-disagreeing draft is the point here. The scripted-stub tests
-    cover the rollback paths exhaustively; this covers the integration.
-    """
+    """The real dev pair. A genuinely-disagreeing draft is the point."""
     from conftest import require_model
 
     transformers = pytest.importorskip("transformers")
@@ -112,54 +81,72 @@ def pair():
     return draft, target, tok
 
 
+@pytest.fixture(scope="module")
+def baselines(pair):
+    """Target greedy continuations, computed once and shared across gammas.
+
+    The baseline does not depend on gamma, so recomputing it per gamma would
+    double the most expensive part of the gate for nothing.
+    """
+    _, target, tok = pair
+    out = {}
+    for prompt in PROMPTS:
+        ids = tok(prompt, return_tensors="pt").input_ids
+        out[prompt] = generate_baseline(
+            target,
+            ids,
+            DecodeConfig(max_new_tokens=MAX_NEW, temperature=0.0, strict=True),
+            eos_token_id=None,  # fixed length: drift must not be masked by early stop
+        ).new_tokens[0].tolist()
+    return out
+
+
 @pytest.mark.needs_model
 @pytest.mark.slow
 @pytest.mark.parametrize("gamma", [1, 4])
-def test_speculative_greedy_is_identical_to_baseline_greedy(pair, gamma: int) -> None:
-    """HARD PASS/FAIL across ~50 prompts. Any divergence is a bug in our code."""
+def test_speculative_greedy_is_identical_to_baseline_greedy(
+    pair, baselines, gamma: int
+) -> None:
+    """HARD PASS/FAIL over 12 x 256 tokens. Any divergence is a bug in our code."""
     draft, target, tok = pair
-    max_new = 16
     divergences: list[str] = []
     total_proposed = 0
     total_accepted = 0
 
     for prompt in PROMPTS:
         ids = tok(prompt, return_tensors="pt").input_ids
-
-        base = generate_baseline(
-            target,
-            ids,
-            DecodeConfig(max_new_tokens=max_new, temperature=0.0, strict=True),
-            eos_token_id=None,
-        )
         spec = generate_speculative(
             draft,
             target,
             ids,
-            DecodeConfig(max_new_tokens=max_new, temperature=0.0, strict=True),
+            DecodeConfig(max_new_tokens=MAX_NEW, temperature=0.0, strict=True),
             gamma=gamma,
             eos_token_id=None,
         )
-
         total_proposed += spec.stats["proposed_draft_tokens"]
         total_accepted += spec.stats["accepted_draft_tokens"]
 
-        if spec.new_tokens[0].tolist() != base.new_tokens[0].tolist():
+        got = spec.new_tokens[0].tolist()
+        want = baselines[prompt]
+        if got != want:
+            # Report WHERE it diverged: the index localises a drift bug far better
+            # than the decoded text, since everything before it matched.
+            idx = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
             divergences.append(
-                f"  {prompt!r}\n"
-                f"    baseline: {tok.decode(base.new_tokens[0])!r}\n"
-                f"    spec:     {tok.decode(spec.new_tokens[0])!r}"
+                f"  {prompt[:44]!r} diverged at token {idx}/{MAX_NEW}\n"
+                f"    baseline: ...{tok.decode(want[max(0, (idx or 0) - 6):(idx or 0) + 6])!r}\n"
+                f"    spec:     ...{tok.decode(got[max(0, (idx or 0) - 6):(idx or 0) + 6])!r}"
             )
 
     assert not divergences, (
         f"speculative greedy diverged from baseline greedy on "
         f"{len(divergences)}/{len(PROMPTS)} prompts at gamma={gamma}:\n"
-        + "\n".join(divergences[:5])
+        + "\n".join(divergences[:4])
     )
 
-    # Guard against a vacuous pass: if the draft agreed with the target
-    # everywhere, no token was ever rejected and the rollback/residual paths never
-    # ran -- the test would be green while checking almost nothing.
+    # Guard against a vacuous pass. If the draft agreed everywhere, nothing was
+    # ever rejected, the rollback and residual paths never ran, and this test
+    # would be green while checking almost nothing.
     alpha = total_accepted / total_proposed
     assert 0.0 < alpha < 1.0, (
         f"alpha={alpha:.3f} at gamma={gamma}: the rejection path was never "
@@ -173,17 +160,16 @@ def test_greedy_is_not_special_cased(pair) -> None:
     """The decoder must contain no temperature==0 branch.
 
     Greedy correctness has to be a *consequence* of the general rule, not a
-    parallel implementation of it -- otherwise the greedy test stops being
-    evidence about the code path that actually runs at temperature > 0.
+    parallel implementation of it -- otherwise the greedy gate stops being evidence
+    about the code path that actually runs at temperature > 0.
     """
     import inspect
 
     from specdec import speculative
 
-    src = inspect.getsource(speculative.generate_speculative)
-    lowered = src.lower()
+    src = inspect.getsource(speculative.generate_speculative).lower()
     for smell in ("temperature == 0", "temperature==0", "if greedy", "argmax"):
-        assert smell not in lowered, (
+        assert smell not in src, (
             f"found {smell!r} in the speculative decoder: greedy must fall out of "
             "the general path, not be special-cased"
         )

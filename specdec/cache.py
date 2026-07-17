@@ -102,33 +102,40 @@ class KVCache:
         """Drop all cached state."""
         self.cache = DynamicCache()
 
-    def check(self, seq_len: int, allow_lag: int = 0) -> None:
-        """Assert the invariant ``cache_len == seq_len - 1``.
+    def check(self, seq_len: int, expect_lag: int = 0) -> None:
+        """Assert the exact invariant ``cache_len == seq_len - 1 - expect_lag``.
 
         ``seq_len`` is the number of committed tokens, including the one whose
         logits we are about to consume. No-op unless ``strict``, so the assertion
         costs nothing on the benchmark path while remaining available whenever a
         result looks suspicious.
 
-        ``allow_lag`` permits the cache to be up to that many positions *behind*
-        the invariant, but never ahead. Only the draft cache uses it, and only for
-        lag 1 -- see :meth:`crop_to_at_most` for why that state is legitimate.
-        Being *ahead* is never legitimate for either model: it means draft tokens
-        advanced the cache and were not rolled back, which is the silent-wrongness
-        bug this class exists to catch. So the tolerance is deliberately one-sided.
+        ``expect_lag`` is an **exact** declaration by the caller, not a tolerance.
+        The caller states how far behind the cache must be, and equality is
+        asserted. This distinction is the whole point: a check that accepted "lag
+        of 0 or 1" would be a range wide enough to contain the very off-by-one
+        this class exists to catch -- it would not be an invariant at all, just a
+        band that happens to include the bug. If the caller knows the draft is
+        exactly one short after a full accept, it must say ``expect_lag=1`` there
+        and ``expect_lag=0`` everywhere else, and each site is then pinned exactly.
         """
         if not self.strict:
             return
-        expected = seq_len - 1
+        expected = seq_len - 1 - expect_lag
         actual = self.length
-        if actual > expected or actual < expected - allow_lag:
-            tolerance = f" (lag of up to {allow_lag} permitted)" if allow_lag else ""
+        if actual != expected:
+            lag_note = (
+                f"\n  (caller declared expect_lag={expect_lag}, so the cache was "
+                f"required to hold exactly seq_len - 1 - {expect_lag} == {expected})"
+                if expect_lag
+                else ""
+            )
             raise CacheInvariantError(
                 f"{self.name}: cache invariant violated.\n"
-                f"  expected cache_len == seq_len - 1 == {expected}{tolerance}\n"
+                f"  expected cache_len == {expected}\n"
                 f"  actual   cache_len == {actual}\n"
                 f"  seq_len  == {seq_len}\n"
-                f"  drift    == {actual - expected:+d}\n"
+                f"  drift    == {actual - expected:+d}{lag_note}\n"
                 "A positive drift means the cache holds K/V for tokens that were "
                 "rejected and rolled back; a negative drift means a forward pass "
                 "was skipped. Either way the next forward pass would attend over "

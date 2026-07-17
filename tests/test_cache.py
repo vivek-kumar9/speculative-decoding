@@ -36,6 +36,45 @@ def test_invariant_is_noop_when_not_strict() -> None:
     cache.check(seq_len=999)  # would be a violation under strict
 
 
+# --------------------------------------------------------------------------
+# expect_lag is an exact declaration, NOT a tolerance
+# --------------------------------------------------------------------------
+#
+# This is the property that keeps check() an invariant. A check that accepted
+# "lag of 0 or 1" would be a band wide enough to contain the very off-by-one it
+# exists to catch. The caller declares the lag it expects; equality is asserted.
+# Both directions below must fail, which is what proves it is not a range.
+
+
+def test_expect_lag_zero_rejects_a_lagging_cache() -> None:
+    """A cache one short must fail when the caller declared no lag."""
+    cache = KVCache(cache=_StubCache(4), name="draft", strict=True)
+    cache.check(seq_len=5, expect_lag=0)  # 4 == 5-1-0, exact
+    with pytest.raises(CacheInvariantError, match=r"drift\s+==\s+-1"):
+        cache.check(seq_len=6, expect_lag=0)  # 4 != 6-1-0
+
+
+def test_expect_lag_one_rejects_an_exact_cache() -> None:
+    """Declaring lag=1 where the cache is exact must ALSO fail.
+
+    The direction that proves this is equality rather than a ceiling: if a lag
+    declaration were merely permissive, an exact cache would satisfy expect_lag=1
+    and the declaration would carry no information.
+    """
+    cache = KVCache(cache=_StubCache(5), name="draft", strict=True)
+    cache.check(seq_len=6, expect_lag=0)  # 5 == 6-1-0, exact
+    with pytest.raises(CacheInvariantError, match=r"drift\s+==\s+\+1"):
+        cache.check(seq_len=6, expect_lag=1)  # 5 != 6-1-1
+
+
+def test_expect_lag_one_accepts_exactly_one_short() -> None:
+    """The legitimate post-full-accept state, and only that state."""
+    cache = KVCache(cache=_StubCache(4), name="draft", strict=True)
+    cache.check(seq_len=6, expect_lag=1)  # 4 == 6-1-1, exact
+    with pytest.raises(CacheInvariantError):
+        cache.check(seq_len=7, expect_lag=1)  # 4 != 7-1-1
+
+
 def test_crop_beyond_length_is_an_error() -> None:
     """Cropping longer than the cache means the caller's mental model is wrong."""
     cache = KVCache.empty(strict=True)
