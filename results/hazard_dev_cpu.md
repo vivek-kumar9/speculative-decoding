@@ -1,4 +1,16 @@
 # Hazard analysis of accepted-length: dev pair, CPU
+# STATUS: PRELIMINARY, G=12 CLUSTERS. SUPERSEDED BY A COLAB RE-RUN.
+#
+# Retained for the record, not for citation. Three known defects:
+#   1. G=12 clusters. The between-prompt alpha SD -- the exact quantity the
+#      decomposition exists to estimate -- carries ~21% relative SE at G=12, and
+#      the pairs cluster bootstrap under-covers below ~30 clusters. A mixture is
+#      being inferred from 12 draws. benchmarks/prompts/ has ~200; use them.
+#   2. Clamped iterations were EXCLUDED rather than prevented. Excluding conditions
+#      the sample on "not the final iteration" -- a selection effect. DecodeConfig
+#      now has max_iterations, which removes clamping at the source.
+#   3. Run on the Mac, where 2 hours was swap rather than compute. The study
+#      contains no timing, so nothing about it needed that machine.
 
 Provenance: distilgpt2 -> gpt2, fp32, sdpa, CPU, temperature=1.0, 12 prompts x 3
 seeds x 256 tokens, M1 MacBook Air. `"publishable": false` -- contains NO timing.

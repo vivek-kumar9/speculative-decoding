@@ -212,6 +212,7 @@ def generate_speculative(
             temperature=config.temperature,
             top_k=config.top_k,
             top_p=config.top_p,
+            mask_id_floor=config.mask_id_floor,
         )
 
     # How far behind the committed prefix the draft cache must be, right now. The
@@ -219,20 +220,35 @@ def generate_speculative(
     # it is a declaration, not a tolerance. After priming, both caches are exact.
     draft_lag = 0
 
-    while stats.emitted < config.max_new_tokens:
+    def _keep_going() -> bool:
+        if config.max_iterations is not None:
+            return stats.iterations < config.max_iterations
+        return stats.emitted < config.max_new_tokens
+
+    while _keep_going():
         seq_len = seq.shape[1]
         # The target is always exact. The draft's expected lag is declared below,
         # at the point where the decoder decides it.
         target_cache.check(seq_len, expect_lag=0)
         draft_cache.check(seq_len, expect_lag=draft_lag)
 
-        # Never draft further than the caller could use. An iteration emits up to
-        # this_gamma + 1 tokens (accepted, plus the correction-or-bonus), so
-        # drafting `budget` tokens can overshoot by one on the final iteration --
-        # drafting `budget - 1` cannot. The max(1, .) keeps gamma >= 1 when a
-        # single token is left; that case is handled by truncation at commit.
-        budget = config.max_new_tokens - stats.emitted
-        this_gamma = min(gamma, max(1, budget - 1))
+        if config.max_iterations is not None:
+            # Fixed-iteration mode. There is no token budget to run out of, so gamma
+            # is never clamped and every iteration draws from the SAME distribution.
+            # This is what a distribution study needs: the alternative -- clamping
+            # and then excluding the clamped iterations -- conditions the sample on
+            # "not the final iteration", which is a selection effect, and it breaks
+            # the estimating-equation identity that holds only at constant gamma.
+            budget = None
+            this_gamma = gamma
+        else:
+            # Never draft further than the caller could use. An iteration emits up
+            # to this_gamma + 1 tokens (accepted, plus the correction-or-bonus), so
+            # drafting `budget` tokens can overshoot by one on the final iteration --
+            # drafting `budget - 1` cannot. The max(1, .) keeps gamma >= 1 when a
+            # single token is left; that case is handled by truncation at commit.
+            budget = config.max_new_tokens - stats.emitted
+            this_gamma = min(gamma, max(1, budget - 1))
 
         # ---------------- 1. Draft ----------------
         draft_tokens: list[torch.Tensor] = []
@@ -327,8 +343,8 @@ def generate_speculative(
         # left (this_gamma was floored at 1, so the iteration could still produce
         # two). Dropping the surplus is sound: the emitted tokens remain a prefix
         # of a correctly-sampled sequence, which is exactly what max_new_tokens
-        # asks for.
-        if len(committed) > budget:
+        # asks for. Never applies in fixed-iteration mode -- there is no budget.
+        if budget is not None and len(committed) > budget:
             committed = committed[:budget]
 
         new_tokens = torch.stack(committed, dim=1)

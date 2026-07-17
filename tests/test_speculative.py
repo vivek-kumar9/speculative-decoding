@@ -396,3 +396,129 @@ def test_gamma_one_matches_baseline_greedy(gpt2) -> None:
     assert spec.new_tokens[0].tolist() == base.new_tokens[0].tolist()
     # A model drafting for itself always agrees, so nothing is ever rejected.
     assert spec.stats["acceptance_rate_alpha"] == 1.0
+
+
+# --------------------------------------------------------------------------
+# Vocabulary padding: no emitted id may exceed len(tokenizer)
+# --------------------------------------------------------------------------
+
+
+class _PaddedDraft(ScriptedDraft):
+    """A draft whose logits favour untrained padding rows.
+
+    Stands in for a padded-vocab model whose untrained rows carry high logits. The
+    dev pair cannot express this (gpt2 has zero padding), which is exactly why it
+    has to be constructed.
+    """
+
+    def __call__(self, input_ids, past_key_values=None, use_cache=True, **kw):
+        out = super().__call__(input_ids, past_key_values=past_key_values,
+                               use_cache=use_cache, **kw)
+        out.logits[..., -1, self.config.vocab_size - 8:] = 20.0  # padding dominates
+        return out
+
+
+@pytest.mark.needs_model
+def test_no_emitted_id_exceeds_tokenizer_vocab(gpt2) -> None:
+    """End-to-end guard against emitting an undecodable id.
+
+    Applies to any padded-vocab pair. Here the padding is simulated by masking gpt2
+    down to a floor BELOW its real vocab: everything at or above the floor must be
+    unreachable, exactly as untrained rows must be on Qwen.
+    """
+    model, tok = gpt2
+    ids = tok(PREFIX, return_tensors="pt").input_ids
+    floor = 40000  # pretend ids >= 40000 are untrained padding
+
+    from specdec.seeding import make_generator
+
+    r = generate_speculative(
+        model, model, ids,
+        DecodeConfig(max_new_tokens=64, temperature=1.0, strict=True, mask_id_floor=floor),
+        gamma=4, generator=make_generator(3), eos_token_id=None,
+    )
+    emitted = r.new_tokens[0].tolist()
+    assert emitted, "generated nothing"
+    assert max(emitted) < floor, (
+        f"emitted id {max(emitted)} >= mask floor {floor}: an untrained padding row "
+        "was sampled and would decode to nothing"
+    )
+
+
+@pytest.mark.needs_model
+def test_baseline_also_respects_the_mask(gpt2) -> None:
+    """The baseline must mask identically, or it samples a different support.
+
+    If only the speculative path masked, baseline-vs-speculative comparisons would
+    be between two different distributions and the equivalence test would be
+    meaningless.
+    """
+    model, tok = gpt2
+    ids = tok(PREFIX, return_tensors="pt").input_ids
+    floor = 40000
+    from specdec.seeding import make_generator
+
+    r = generate_baseline(
+        model, ids,
+        DecodeConfig(max_new_tokens=64, temperature=1.0, strict=True, mask_id_floor=floor),
+        generator=make_generator(3), eos_token_id=None,
+    )
+    assert max(r.new_tokens[0].tolist()) < floor
+
+
+# --------------------------------------------------------------------------
+# max_iterations: fixed-iteration decoding leaves no clamped iterations
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.needs_model
+@pytest.mark.parametrize("gamma", [3, 4, 6])
+def test_max_iterations_never_clamps_gamma(gpt2, gamma: int) -> None:
+    """Fixed-iteration mode: every iteration draws from the SAME distribution.
+
+    This is what a distribution study needs. Under max_new_tokens the final
+    iteration is budget-clamped to a smaller gamma, and excluding those afterwards
+    conditions the sample on 'not the final iteration' -- a selection effect. Fixing
+    it at the source removes the effect rather than correcting for it.
+    """
+    model, tok = gpt2
+    ids = tok(PREFIX, return_tensors="pt").input_ids
+    from specdec.seeding import make_generator
+
+    r = generate_speculative(
+        model, model, ids,
+        DecodeConfig(temperature=1.0, strict=True, trace=True, max_iterations=25),
+        gamma=gamma, generator=make_generator(11), eos_token_id=None,
+    )
+    assert r.stats["iterations"] == 25
+    assert all(t.this_gamma == gamma for t in r.trace), (
+        f"clamped iterations present: {sorted({t.this_gamma for t in r.trace})}"
+    )
+    # And the dispersion machinery must find nothing to exclude.
+    from specdec.dispersion import split_clamped
+
+    clean, clamped = split_clamped(r.trace, gamma)
+    assert len(clamped) == 0 and len(clean) == 25
+
+
+@pytest.mark.needs_model
+def test_max_new_tokens_still_clamps(gpt2) -> None:
+    """The contrast: token-budget mode DOES clamp, which is why max_iterations exists.
+
+    32 rather than 30 deliberately. A model drafting for itself accepts everything,
+    so it emits exactly gamma+1 = 5 tokens per iteration; 30 divides evenly and the
+    budget never lands awkwardly, so nothing clamps. 32 leaves a remainder of 2,
+    which forces the final iteration to draft a smaller gamma -- the very effect
+    being demonstrated.
+    """
+    model, tok = gpt2
+    ids = tok(PREFIX, return_tensors="pt").input_ids
+    from specdec.seeding import make_generator
+
+    r = generate_speculative(
+        model, model, ids,
+        DecodeConfig(max_new_tokens=32, temperature=1.0, strict=True, trace=True),
+        gamma=4, generator=make_generator(11), eos_token_id=None,
+    )
+    assert r.new_tokens.shape[1] == 32
+    assert any(t.this_gamma < 4 for t in r.trace), "expected a budget-clamped final iteration"

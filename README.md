@@ -210,6 +210,38 @@ because it ran the check in a *fresh subprocess*. The real bootstrap therefore
 installs, restarts, and then **asserts** `transformers.__version__ == "4.57.6"`
 before any model loads — a hard failure, not a warning.
 
+**Qwen2 GQA cache rollback: verified on the T4.** gpt2 is MHA, so the earlier
+gpt2 result said nothing about Qwen2's grouped-query cache, whose head dimension
+differs. Measured on the benchmark pair, fp16:
+
+| | draft (0.5B) | target (3B) |
+| --- | --- | --- |
+| heads | 14 attn / 2 kv (GQA 1:7) | 16 attn / 2 kv (GQA 1:8) |
+| head_dim | 64 | 128 |
+| KV cache shape | `[1, 2, 12, 64]` | `[1, 2, 12, 128]` |
+| crop 12→8, `max|diff|` | 0.0, bit-identical | 0.0, bit-identical |
+
+sdpa on both, tokenizers identical, peak VRAM 6.78 / 14.56 GB, capability (7,5)
+Turing so FA2 correctly excluded.
+
+**Vocabulary padding is masked.** Qwen2.5 has `len(tokenizer) = 151665` but
+`config.vocab_size = 151936` — **271 untrained rows that decode to no token** and
+still carry logits. The residual `norm(max(0, p'-q'))` spans the whole vector and
+the two models' untrained rows are independently arbitrary, so a rejection can emit
+an undecodable id. An all-zero embedding row gives logit `0.0`, which out-ranks
+every rare-but-real token with a negative logit — this is not a tail event.
+
+`mask_id_floor = len(tokenizer)` is derived at load, asserted equal across draft
+and target, applied inside `sampling.py` **before** the transform, and recorded in
+every results JSON. *Identically* is load-bearing: masking one side changes p'
+relative to q' and corrupts the acceptance ratio (`test_asymmetric_masking_breaks_the_acceptance_ratio`).
+
+Nothing in the suite could have caught this before. Greedy parity: argmax never
+lands there. Tier 1: compares against exact `p'`, which itself contains the garbage
+support — self-consistent, passes. Baseline-vs-spec: both sample the same padded
+distribution. And the dev pair is structurally blind — gpt2 has 50257 = 50257, zero
+padding. The clean dev result *was* the blind spot.
+
 **Attention implementation is pinned, not defaulted.** `attn_implementation="sdpa"`
 is requested in the config, asserted after load, and recorded in every results
 JSON. eager vs sdpa materially changes tokens/sec, and transformers picks the

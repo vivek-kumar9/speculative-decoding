@@ -20,6 +20,7 @@ actually exercised rather than silently falling back to MHA.
 
 # ============================ COLAB CELL START ============================
 import json
+import os
 import subprocess
 import sys
 
@@ -34,6 +35,10 @@ print(f"torch        : {torch.__version__} | cuda {torch.version.cuda}")
 print(f"gpu          : {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NONE'}")
 cap = torch.cuda.get_device_capability(0) if torch.cuda.is_available() else None
 print(f"capability   : {cap}  (T4 = (7, 5) Turing; FA2 needs (8, 0)+)")
+# The runtime image is what pins reproducibility on Colab -- the torch version is
+# downstream of it. Every script prints it, and it goes into every results JSON.
+# "near-certainly the same image" is exactly the standard these cells replace.
+print(f"runtime tag  : {os.environ.get('COLAB_RELEASE_TAG')}")
 
 if not torch.cuda.is_available():
     print("\n!! FAIL: no CUDA. Runtime -> Change runtime type -> T4 GPU.")
@@ -143,6 +148,7 @@ if line is None:
     print(raw[-3000:])
 else:
     r = json.loads(line[len("SPECDEC_QWEN "):])
+    r["colab_release_tag"] = os.environ.get("COLAB_RELEASE_TAG")
     for role in ("draft", "target"):
         d = r[role]
         print(f"{role:6s} {d['model']}")

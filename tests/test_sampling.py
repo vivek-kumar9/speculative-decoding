@@ -280,3 +280,141 @@ def test_negative_control_raw_p_against_filtered_q() -> None:
     # Acceptance/residual computed against raw p, but the claim is about p'.
     emission = _emission_distribution(p_raw, q_filtered)
     assert torch.max((emission - p_filtered).abs()).item() < TOL
+
+
+# --------------------------------------------------------------------------
+# Vocabulary padding: untrained embedding rows must never be emitted
+# --------------------------------------------------------------------------
+#
+# A model's config.vocab_size often exceeds len(tokenizer) -- Qwen2.5 pads 151665
+# real tokens to 151936 so the embedding tiles nicely. Those 271 rows are UNTRAINED
+# and decode to nothing, yet they carry logits. The residual norm(max(0, p' - q'))
+# spans the whole vector and the two models' untrained rows are independently
+# arbitrary, so a rejection can emit an undecodable id.
+#
+# An all-zero embedding row yields logit 0.0, which ranks ABOVE every rare-but-real
+# token with a negative logit -- so this is not a tail event to be waved away.
+#
+# The dev pair cannot exercise this: gpt2 has 50257 == 50257, zero padding. That is
+# exactly why these cases are synthetic with the padding built in deliberately.
+
+PADDED_VOCAB = 40
+REAL_VOCAB = 32          # ids 32..39 are untrained padding
+
+
+def _padded_logits(seed: int, pad_logit: float = 5.0) -> torch.Tensor:
+    """Logits whose padding rows carry HIGH values -- the dangerous case.
+
+    Real tokens get modest logits; the untrained rows get a large one, standing in
+    for the all-zero-embedding case where padding out-ranks real tokens.
+    """
+    g = torch.Generator().manual_seed(seed)
+    logits = torch.randn(PADDED_VOCAB, generator=g) * 0.5 - 1.0  # real: around -1
+    logits[REAL_VOCAB:] = pad_logit                              # padding: dominant
+    return logits
+
+
+def test_mask_removes_padding_from_support() -> None:
+    probs = apply_sampling_transform(
+        _padded_logits(0), temperature=1.0, mask_id_floor=REAL_VOCAB
+    )
+    assert probs[REAL_VOCAB:].sum().item() == 0.0
+    assert abs(probs.sum().item() - 1.0) < TOL
+
+
+def test_without_mask_padding_dominates_the_distribution() -> None:
+    """Demonstrates the bug rather than asserting it in prose.
+
+    Unmasked, the untrained rows carry the overwhelming majority of the mass. This
+    is what would be sampled from.
+    """
+    probs = apply_sampling_transform(_padded_logits(0), temperature=1.0)
+    assert probs[REAL_VOCAB:].sum().item() > 0.9
+
+
+def test_mask_applies_before_greedy_argmax() -> None:
+    """Greedy must not land on padding either.
+
+    An untrained row can be the argmax outright, so masking has to precede the
+    argmax rather than merely reweighting a softmax.
+    """
+    logits = _padded_logits(1)
+    assert int(logits.argmax()) >= REAL_VOCAB, "test setup: padding should win unmasked"
+    probs = apply_sampling_transform(logits, temperature=0.0, mask_id_floor=REAL_VOCAB)
+    assert int(probs.argmax()) < REAL_VOCAB
+
+
+def test_residual_cannot_emit_padding_when_both_sides_masked() -> None:
+    """THE case that matters: the residual is where padding would surface.
+
+    p' and q' both masked -> max(0, p' - q') is zero on the padding rows, so the
+    correction token drawn on rejection cannot be an undecodable id.
+    """
+    p = apply_sampling_transform(_padded_logits(2), temperature=1.0, mask_id_floor=REAL_VOCAB)
+    q = apply_sampling_transform(_padded_logits(3), temperature=1.0, mask_id_floor=REAL_VOCAB)
+    residual = residual_probs(p, q)
+    assert residual[REAL_VOCAB:].sum().item() == 0.0
+    for _ in range(200):
+        assert int(sample_from_probs(residual)) < REAL_VOCAB
+
+
+@pytest.mark.xfail(reason="negative control: without the mask the residual emits padding ids", strict=True)
+def test_negative_control_unmasked_residual_emits_padding() -> None:
+    """NEGATIVE CONTROL. Without the mask, padding ids ARE emitted.
+
+    If this ever passes, the mask has stopped being necessary -- or, far more
+    likely, the test stopped exercising the padded case and the suite has quietly
+    lost its only defence against emitting undecodable tokens.
+    """
+    # Asymmetric padding logits so the residual has mass up there.
+    p = apply_sampling_transform(_padded_logits(2, pad_logit=6.0), temperature=1.0)
+    q = apply_sampling_transform(_padded_logits(3, pad_logit=2.0), temperature=1.0)
+    residual = residual_probs(p, q)
+    assert residual[REAL_VOCAB:].sum().item() == 0.0
+
+
+def test_emission_identity_still_exact_under_masking() -> None:
+    """Masking must not break the core guarantee: emission is still exactly p'.
+
+    The mask restricts the support; within that support the algorithm's exactness
+    is untouched. If masking broke the identity it would be trading one bug for
+    another.
+    """
+    p = apply_sampling_transform(_padded_logits(4), temperature=1.0, mask_id_floor=REAL_VOCAB)
+    q = apply_sampling_transform(_padded_logits(5), temperature=1.0, mask_id_floor=REAL_VOCAB)
+    emission = _emission_distribution(p, q)
+    assert torch.max((emission - p).abs()).item() < TOL
+
+
+def test_asymmetric_masking_breaks_the_acceptance_ratio() -> None:
+    """Masking one side only is a bug, and this is what it does.
+
+    'Identically' is load-bearing: mask the draft but not the target and the
+    emission is no longer p'. Recorded as a test so the requirement is enforced
+    rather than merely documented.
+    """
+    p_unmasked = apply_sampling_transform(_padded_logits(4), temperature=1.0)
+    q_masked = apply_sampling_transform(_padded_logits(5), temperature=1.0, mask_id_floor=REAL_VOCAB)
+    p_masked = apply_sampling_transform(_padded_logits(4), temperature=1.0, mask_id_floor=REAL_VOCAB)
+
+    emission = _emission_distribution(p_unmasked, q_masked)
+    assert torch.max((emission - p_masked).abs()).item() > 0.01, (
+        "asymmetric masking should corrupt the emission; if it does not, the test "
+        "is no longer exercising the padded case"
+    )
+
+
+def test_mask_floor_beyond_vocab_is_a_noop() -> None:
+    """An unpadded model (mask_id_floor == vocab) must be unaffected.
+
+    gpt2 is exactly this case: 50257 == 50257. The mask must cost it nothing.
+    """
+    logits = torch.randn(REAL_VOCAB, generator=torch.Generator().manual_seed(9))
+    a = apply_sampling_transform(logits, temperature=1.0)
+    b = apply_sampling_transform(logits, temperature=1.0, mask_id_floor=REAL_VOCAB)
+    assert torch.allclose(a, b)
+
+
+def test_invalid_mask_floor_rejected() -> None:
+    with pytest.raises(ValueError, match="mask_id_floor"):
+        apply_sampling_transform(torch.randn(REAL_VOCAB), mask_id_floor=0)

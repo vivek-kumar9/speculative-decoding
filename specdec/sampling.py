@@ -44,6 +44,7 @@ def apply_sampling_transform(
     temperature: float = 1.0,
     top_k: int | None = None,
     top_p: float | None = None,
+    mask_id_floor: int | None = None,
 ) -> torch.Tensor:
     """Map raw logits to a normalised probability vector.
 
@@ -53,8 +54,8 @@ def apply_sampling_transform(
     against a top-p-filtered q) breaks the equivalence guarantee while still
     producing plausible text.
 
-    Order is temperature -> top-k -> top-p, matching the convention that
-    truncation operates on the temperature-scaled distribution.
+    Order is mask -> temperature -> top-k -> top-p. The mask comes first because it
+    is a statement about which tokens *exist*, not a preference among them.
 
     Args:
         logits: ``(..., vocab)`` raw model logits.
@@ -63,9 +64,34 @@ def apply_sampling_transform(
         top_k: keep only the ``k`` highest-probability tokens, or None.
         top_p: keep the smallest prefix of tokens whose cumulative probability
             reaches ``top_p`` (nucleus sampling), or None.
+        mask_id_floor: set every logit at index >= this to ``-inf``. Pass
+            ``len(tokenizer)`` when the model's embedding is padded beyond the real
+            vocabulary. See below -- this is not optional hygiene.
 
     Returns:
         ``(..., vocab)`` probabilities summing to 1 along the last dim.
+
+    Vocabulary padding:
+        A model's ``config.vocab_size`` frequently exceeds ``len(tokenizer)`` --
+        Qwen2.5 pads 151665 real tokens up to 151936 so the embedding matrix tiles
+        nicely. Those 271 rows are **untrained** and correspond to no token, yet
+        they carry logits like any other row.
+
+        This is not a rounding concern, it is a correctness bug with teeth. The
+        residual ``norm(max(0, p' - q'))`` spans the whole logit vector, and the two
+        models' untrained rows are independently arbitrary -- so the residual can
+        put mass on an id that decodes to nothing. An all-zero embedding row yields
+        logit ``0.0``, which ranks *above* every rare-but-real token whose logit is
+        negative, not below it. The failure is a rejection away.
+
+        Masking must be applied **identically to draft and target**. That is load
+        bearing: masking one side and not the other changes p' relative to q' and
+        silently corrupts the acceptance ratio -- the exact class of bug this
+        module's single-transform design exists to prevent.
+
+        :func:`specdec.models.load_pair` derives ``mask_id_floor`` from the
+        tokenizer, asserts the two models agree on it, and records it in every
+        results JSON.
 
     Greedy degeneracy:
         At ``temperature == 0`` this returns a one-hot vector on the argmax. That
@@ -83,8 +109,18 @@ def apply_sampling_transform(
         raise ValueError(f"top_k must be >= 1 or None, got {top_k}")
     if top_p is not None and not (0.0 < top_p <= 1.0):
         raise ValueError(f"top_p must be in (0, 1] or None, got {top_p}")
+    if mask_id_floor is not None and mask_id_floor <= 0:
+        raise ValueError(f"mask_id_floor must be >= 1 or None, got {mask_id_floor}")
 
     logits = logits.float()
+
+    # Mask untrained padding rows FIRST -- before temperature, before truncation,
+    # and before the greedy argmax. An untrained row's logit is arbitrary and can
+    # out-rank real tokens, so it has to be removed from the support rather than
+    # merely made unlikely.
+    if mask_id_floor is not None and mask_id_floor < logits.shape[-1]:
+        ids = torch.arange(logits.shape[-1], device=logits.device)
+        logits = logits.masked_fill(ids >= mask_id_floor, float("-inf"))
 
     # Greedy: one-hot on argmax. Ties break to the lowest index, matching
     # torch.argmax, so this stays bit-for-bit consistent with the baseline.

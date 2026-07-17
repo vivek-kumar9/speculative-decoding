@@ -14,6 +14,23 @@ seed: 1234
 # value is asserted at load and recorded into every results JSON.
 # Not flash_attention_2: the T4 is Turing (SM 7.5); FA2 needs Ampere (SM 8.0+).
 attn_implementation: sdpa
+# Batch ablation. B<=8 was under-scoped: GQA makes the KV cache tiny, so the T4 has
+# far more headroom than an MHA intuition suggests.
+#
+# Computed from the configs (2 * n_kv * head_dim * layers * 2 bytes, K and V, fp16):
+#   draft  Qwen2.5-0.5B: 14 attn / 2 kv (GQA 1:7),  head_dim 64,  24 layers -> 12 KB/token
+#   target Qwen2.5-3B:   16 attn / 2 kv (GQA 1:8),  head_dim 128, 36 layers -> 36 KB/token
+#   combined: 48 KB/token
+#
+# Against ~7.8GB free after load (measured on the T4), at L=1024:
+#   B=8 -> 0.38GB, B=16 -> 0.75GB, B=32 -> 1.5GB, B=64 -> 3.0GB.
+# So B=32 is comfortable and B=64 would fit. Stopping at 8 risks reporting a curve
+# that is still declining at its right edge; a curve that visibly FLATTENS is a far
+# stronger claim, since the decay is the headline finding.
+batch_sizes: [1, 2, 4, 8, 16, 32]
+
 notes: >
   Benchmark pair for the T4. Ungated. Every timing number in the README comes
   from this config. NOT YET RUN -- see results/ for what has actually executed.
+  Vocab is padded (151665 real tokens -> 151936 rows): mask_id_floor is derived
+  from the tokenizer at load and applied identically to draft and target.

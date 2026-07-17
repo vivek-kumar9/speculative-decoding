@@ -173,6 +173,21 @@ def assert_tokenizer_compatible(
         info["model_vocab_size"] = d_size
         info["vocab_padding"] = d_size - tok_size
 
+        # The floor above which logits are untrained padding and must be masked.
+        # ONE value, shared by both models: masking them asymmetrically would change
+        # p' relative to q' and silently corrupt the acceptance ratio. Recorded so
+        # any result is traceable to the support it was sampled from.
+        info["mask_id_floor"] = tok_size
+        if info["vocab_padding"] > 0:
+            info["mask_required"] = True
+            info["mask_note"] = (
+                f"{info['vocab_padding']} untrained embedding rows "
+                f"[{tok_size}, {d_size}) decode to no token; masked to -inf "
+                "identically for draft and target before the sampling transform"
+            )
+        else:
+            info["mask_required"] = False
+
     return info
 
 
@@ -236,6 +251,27 @@ class ModelPair:
     @property
     def eos_token_id(self) -> int | None:
         return self.tokenizer.eos_token_id
+
+    @property
+    def mask_id_floor(self) -> int:
+        """Logits at or above this index are untrained padding and must be masked.
+
+        Thread this into DecodeConfig. It is a property of the pair, not a
+        preference: on a padded-vocab model the residual can otherwise emit an id
+        that decodes to nothing. See sampling.apply_sampling_transform.
+        """
+        return int(self.compat["mask_id_floor"])
+
+    def decode_config(self, **kwargs) -> "DecodeConfig":
+        """Build a DecodeConfig with mask_id_floor already correct for this pair.
+
+        Exists so the mask cannot be forgotten. Constructing DecodeConfig by hand
+        against a padded-vocab pair is the bug; this is the path that isn't.
+        """
+        from .baseline import DecodeConfig
+
+        kwargs.setdefault("mask_id_floor", self.mask_id_floor)
+        return DecodeConfig(**kwargs)
 
     def provenance(self) -> dict[str, Any]:
         return {**self.config.to_dict(), **self.compat}

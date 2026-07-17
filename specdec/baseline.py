@@ -40,6 +40,18 @@ class DecodeConfig:
     top_k: int | None = None
     top_p: float | None = None
     strict: bool = False
+    # Mask logits at index >= this to -inf, identically for draft and target.
+    # Set from len(tokenizer) by models.load_pair. Untrained embedding padding rows
+    # carry arbitrary logits and can be emitted as undecodable ids -- see
+    # sampling.apply_sampling_transform. Not optional on any padded-vocab model.
+    mask_id_floor: int | None = None
+    # Stop after this many speculative ITERATIONS rather than after
+    # max_new_tokens. Fixed-iteration decoding keeps this_gamma == gamma always, so
+    # no iteration is budget-clamped. That matters for distribution studies: the
+    # alternative is excluding clamped iterations, which conditions on "not the
+    # final iteration" -- a selection effect you then have to reason about -- and it
+    # breaks the estimating-equation identity, which holds only at constant gamma.
+    max_iterations: int | None = None
     # Record a per-iteration trace (speculative only). Opt-in: the benchmark path
     # should not grow a list per iteration, and only the Phase 6 distributional
     # analysis needs it.
@@ -51,6 +63,8 @@ class DecodeConfig:
             "temperature": self.temperature,
             "top_k": self.top_k,
             "top_p": self.top_p,
+            "mask_id_floor": self.mask_id_floor,
+            "max_iterations": self.max_iterations,
         }
 
 
@@ -144,6 +158,7 @@ def generate_baseline(
             temperature=config.temperature,
             top_k=config.top_k,
             top_p=config.top_p,
+            mask_id_floor=config.mask_id_floor,
         )
         next_token = sample_from_probs(probs, generator=generator).unsqueeze(-1)
 

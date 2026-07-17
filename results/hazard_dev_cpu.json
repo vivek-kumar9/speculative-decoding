@@ -1,4 +1,14 @@
 {
+  "_status": "PRELIMINARY -- superseded",
+  "_clusters_G": 12,
+  "_defects": [
+    "G=12 clusters: between-prompt SD has ~21% relative SE; pairs cluster bootstrap under-covers below ~30 clusters",
+    "clamped iterations excluded rather than prevented (selection effect); DecodeConfig.max_iterations now removes clamping at the source",
+    "run on the Mac under swap; the study contains no timing and did not need it"
+  ],
+  "_superseded_by": "Colab re-run on ~200 prompts, after the vocab mask",
+  "kind": "distribution_study",
+  "timing": false,
   "gamma_4": {
     "excess": {
       "alpha_hat": 0.6778003101514971,
