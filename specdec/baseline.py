@@ -40,6 +40,10 @@ class DecodeConfig:
     top_k: int | None = None
     top_p: float | None = None
     strict: bool = False
+    # Record a per-iteration trace (speculative only). Opt-in: the benchmark path
+    # should not grow a list per iteration, and only the Phase 6 distributional
+    # analysis needs it.
+    trace: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +62,10 @@ class DecodeResult:
     new_tokens: torch.Tensor         # (B, new_tokens)
     num_forward_passes: int = 0      # target-model forward passes
     stats: dict[str, Any] = field(default_factory=dict)
+    # Per-iteration records, populated only when DecodeConfig.trace is set.
+    # Deliberately NOT in stats: it must not bloat every results JSON, and only
+    # the Phase 6 distributional analysis consumes it.
+    trace: list = field(default_factory=list)
 
     def text(self, tokenizer) -> list[str]:
         return tokenizer.batch_decode(self.new_tokens, skip_special_tokens=True)

@@ -42,6 +42,31 @@ from dataclasses import dataclass
 def expected_tokens_per_iteration(alpha: float, gamma: int) -> float:
     """Leviathan Eq. 1: ``(1 - alpha^(gamma+1)) / (1 - alpha)``.
 
+    .. warning::
+       **Comparing a measured mean against this carries exactly one bit of
+       information, and part of that agreement is fit rather than confirmation.**
+
+       ``alpha_hat = accepted/evaluated`` is the MLE, so it is not free to disagree
+       with the sample mean. For N iterations at constant gamma, with ``A_i``
+       accepted in iteration i, an iteration evaluates ``E_i = A_i + 1{A_i < gamma}``
+       positions (the accepted ones, plus the single rejection the loop breaks on).
+       Hence
+
+           alpha_hat = sum A_i / sum E_i = Abar / (Abar + 1 - p_hat_gamma)
+       =>  Abar      = alpha_hat (1 - p_hat_gamma) / (1 - alpha_hat)     [sample]
+
+       while this function, at that same alpha_hat, gives
+
+           E[A]      = alpha_hat (1 - alpha_hat^gamma) / (1 - alpha_hat) [model]
+
+       Identical prefactor. So "measured mean vs Eq. 1" reduces *algebraically* to
+       "p_hat_gamma vs alpha_hat^gamma" and says nothing else about the shape of the
+       distribution. A mean can agree while the distribution is plainly wrong.
+
+       Use :mod:`specdec.dispersion` for the real test: the hazard profile
+       ``alpha_k = P(accept at k | reached k)``, which is what the geometric model
+       actually asserts is constant.
+
     Equivalently ``sum_{i=0..gamma} alpha^i``, which is the form used at
     ``alpha == 1`` where the closed form is 0/0. The sum is the honest limit: with
     alpha=1 every draft token is accepted, so an iteration always emits gamma+1.

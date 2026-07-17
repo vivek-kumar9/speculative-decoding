@@ -47,6 +47,37 @@ from .sampling import (
 )
 
 
+@dataclass(frozen=True)
+class IterationRecord:
+    """One speculative iteration, recorded for distributional analysis.
+
+    Aggregate counters cannot support the Phase 6 analysis: a hazard profile needs
+    to know, per iteration, how far the draft got before being rejected and how far
+    it was *allowed* to get. Two ints per iteration is nothing against a forward
+    pass, but the trace is opt-in so the benchmark path carries no list growth.
+    """
+
+    this_gamma: int   # the gamma actually used -- the budget can clamp it below the request
+    n_accepted: int   # accepted before the first rejection (== this_gamma on a full accept)
+
+    @property
+    def emitted(self) -> int:
+        """Accepted, plus the one correction-or-bonus token."""
+        return self.n_accepted + 1
+
+    @property
+    def full_accept(self) -> bool:
+        return self.n_accepted == self.this_gamma
+
+    def reached(self, k: int) -> bool:
+        """Whether position k (1-indexed) was drafted AND reached without prior reject."""
+        return self.this_gamma >= k and self.n_accepted >= k - 1
+
+    def accepted_at(self, k: int) -> bool:
+        """Whether position k was accepted. Only meaningful if reached(k)."""
+        return self.n_accepted >= k
+
+
 @dataclass
 class SpecStats:
     """Per-run acceptance bookkeeping.
@@ -81,6 +112,7 @@ class SpecStats:
     rejections: int = 0
     emitted: int = 0
     accepted_lengths: list[int] = field(default_factory=list)
+    trace: list[IterationRecord] = field(default_factory=list)
     draft_forward_passes: int = 0
     target_forward_passes: int = 0
 
@@ -268,6 +300,8 @@ def generate_speculative(
         # test -- the loop breaks at the first rejection, so anything after it was
         # never tested and must not sit in alpha's denominator. See SpecStats.
         rejected_here = 1 if n_accepted < this_gamma else 0
+        if config.trace:
+            stats.trace.append(IterationRecord(this_gamma=this_gamma, n_accepted=n_accepted))
         stats.proposed += this_gamma
         stats.accepted += n_accepted
         stats.rejections += rejected_here
@@ -352,6 +386,7 @@ def generate_speculative(
         sequences=seq,
         new_tokens=generated,
         num_forward_passes=stats.target_forward_passes,
+        trace=stats.trace,
         stats={
             "decoder": "speculative",
             "gamma": gamma,

@@ -304,3 +304,50 @@ def test_gamma_one_is_a_degenerate_control_not_evidence(alpha: float) -> None:
     assert expected_tokens_per_iteration(alpha, 1) == pytest.approx(1 + alpha, rel=1e-9)
     se = tokens.float().std().item() / math.sqrt(n)
     assert abs(measured - (1 + alpha)) < 4 * se
+
+
+# --------------------------------------------------------------------------
+# The estimating-equation identity: why the mean test carries one bit
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gamma", [2, 4, 6])
+@pytest.mark.parametrize("alpha", [0.4, 0.6677, 0.85])
+def test_mle_identity_makes_mean_comparison_equivalent_to_full_accept_rate(
+    alpha: float, gamma: int
+) -> None:
+    """Sample mean == model mean  <=>  p_hat_gamma == alpha^gamma. Exactly.
+
+    Pins the algebra that makes the mean test one-dimensional, so nobody later
+    reports mean agreement as though it validated the distribution's shape.
+    """
+    # If the full-accept rate is exactly alpha^gamma, the estimating equation must
+    # reproduce the model mean identically -- not approximately.
+    p_gamma = alpha**gamma
+    abar_sample = alpha * (1 - p_gamma) / (1 - alpha)
+    abar_model = sum(alpha**j for j in range(1, gamma + 1))
+    assert abar_sample == pytest.approx(abar_model, rel=1e-12)
+
+    # And Eq. 1 is that plus the always-emitted correction/bonus token.
+    assert expected_tokens_per_iteration(alpha, gamma) == pytest.approx(
+        abar_model + 1, rel=1e-12
+    )
+
+
+def test_dev_pair_mean_agreement_concealed_excess_full_accepts() -> None:
+    """The committed false negative, pinned as a regression.
+
+    These are the real measured numbers whose *means* looked fine (obs 2.5793 vs
+    geom 2.6101). Backing p_hat out of them shows +7.7% and +17.6% excess
+    full-accepts -- over-dispersion that the mean comparison could not surface,
+    because the mean only ever carried that one quantity.
+    """
+    for gamma, alpha_hat, mean_emitted, want_excess in (
+        (4, 0.6677, 2.5793, 0.077),
+        (6, 0.6785, 2.8683, 0.176),
+    ):
+        abar = mean_emitted - 1.0
+        p_hat = 1.0 - abar * (1 - alpha_hat) / alpha_hat
+        excess = p_hat / alpha_hat**gamma - 1.0
+        assert excess == pytest.approx(want_excess, abs=0.005)
+        assert excess > 0, "excess full-accepts should be positive at both gammas"
