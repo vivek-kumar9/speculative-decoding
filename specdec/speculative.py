@@ -191,6 +191,7 @@ def generate_speculative(
     prompt_len = input_ids.shape[1]
     seq = input_ids
     stats = SpecStats()
+    recorded_logits: list[torch.Tensor] = []
 
     draft_cache = KVCache.empty(name="draft", strict=config.strict)
     target_cache = KVCache.empty(name="target", strict=config.strict)
@@ -354,6 +355,15 @@ def generate_speculative(
         stats.emitted += len(committed)
         stats.accepted_lengths.append(len(committed))
 
+        # Shadow-check recording. target_logits[:, k] is the distribution the target
+        # produced (from its incremental, rolled-back cache) for the token committed
+        # at position k of this iteration. Rows 0..len(committed)-1 line up one-to-one
+        # with the committed tokens. A fresh full-sequence pass recomputes these from
+        # the clean prefix; if the cache was ever contaminated, they diverge. Raw
+        # logits, not transformed -- the fresh pass produces raw logits too.
+        if config.record_logits:
+            recorded_logits.append(target_logits[0, : len(committed), :].detach().clone())
+
         # ---------------- 5. Roll back ----------------
         # Both caches ran ahead over tokens that may not have survived. Crop to the
         # committed prefix minus one, restoring the invariant.
@@ -395,14 +405,18 @@ def generate_speculative(
                     keep = seq.shape[1] - 1
                     target_cache.crop_to_at_most(keep)
                     draft_cache.crop_to_at_most(keep)
+                    if config.record_logits and recorded_logits:
+                        recorded_logits[-1] = recorded_logits[-1][:cut]
                 break
 
     generated = seq[:, prompt_len:]
+    committed_logits = torch.cat(recorded_logits, dim=0) if recorded_logits else None
     return DecodeResult(
         sequences=seq,
         new_tokens=generated,
         num_forward_passes=stats.target_forward_passes,
         trace=stats.trace,
+        committed_logits=committed_logits,
         stats={
             "decoder": "speculative",
             "gamma": gamma,

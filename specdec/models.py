@@ -177,12 +177,42 @@ def assert_tokenizer_compatible(
         # ONE value, shared by both models: masking them asymmetrically would change
         # p' relative to q' and silently corrupt the acceptance ratio. Recorded so
         # any result is traceable to the support it was sampled from.
-        info["mask_id_floor"] = tok_size
+        #
+        # The floor is len(tokenizer.get_vocab()), which INCLUDES added special
+        # tokens -- NOT tokenizer.vocab_size, which excludes them. On Qwen2.5 those
+        # are different numbers and the specials (<|endoftext|>, <|im_start|>,
+        # <|im_end|>) live in the gap. Masking at vocab_size would mask EOS: every
+        # generation would run to max_new_tokens and every test would still pass,
+        # because they all bound on max_new_tokens rather than observing EOS. The
+        # source attribute is recorded, and the guard below fires if EOS or any
+        # special ever lands at or above the floor. gpt2 hides this entirely --
+        # all three numbers coincide at 50257 -- so the guard is what protects it.
+        floor = tok_size
+        info["mask_id_floor"] = floor
+        info["mask_id_floor_source"] = "len(tokenizer.get_vocab())"
+
+        specials = list(getattr(draft_tokenizer, "all_special_ids", []) or [])
+        eos = getattr(draft_tokenizer, "eos_token_id", None)
+        above = [s for s in specials if s is not None and s >= floor]
+        if eos is not None and eos >= floor:
+            above.append(eos)
+        if above:
+            raise TokenizerMismatch(
+                f"mask_id_floor={floor} would mask special token id(s) "
+                f"{sorted(set(above))} (eos={eos}). Masking these to -inf removes "
+                "EOS from the support and generation never terminates. The floor "
+                "must sit ABOVE every real token, specials included -- use "
+                "len(tokenizer) / len(get_vocab()), never tokenizer.vocab_size."
+            )
+        info["eos_token_id"] = eos
+        info["num_special_tokens"] = len(specials)
+        info["max_special_id"] = max(specials) if specials else None
+
         if info["vocab_padding"] > 0:
             info["mask_required"] = True
             info["mask_note"] = (
                 f"{info['vocab_padding']} untrained embedding rows "
-                f"[{tok_size}, {d_size}) decode to no token; masked to -inf "
+                f"[{floor}, {d_size}) decode to no token; masked to -inf "
                 "identically for draft and target before the sampling transform"
             )
         else:

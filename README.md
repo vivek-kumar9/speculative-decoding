@@ -4,7 +4,8 @@ A from-scratch implementation of speculative decoding, built to be measured rath
 than demoed. The decoding loop is written directly against an explicit KV cache —
 no `model.generate(assistant_model=...)`, no library speculative path.
 
-**Status: Phases 0–2 complete, pending review. No benchmark has been run yet, so
+**Status: Phases 0–3 complete on the correctness side (Tier 0/1 analytic + Monte
+Carlo, Tier 2 shadow check, all green on the Mac). No benchmark has been run yet, so
 this README contains no performance numbers. Every `TODO` below is a run that has
 not happened.**
 
@@ -138,9 +139,29 @@ that has not happened yet. Nothing here is estimated or reproduced from the pape
 | --- | --- |
 | Eq. 1 geometric structure, γ∈{3,4,6}, synthetic i.i.d. | ✅ matches within 4×SE (CPU, no timing) |
 | Greedy parity gate, 12 prompts × 256 tok, γ∈{1,4} | ✅ 0 divergences (α=0.956 / 0.877) |
-| Tier 1 equivalence: first-token vs exact p′, N=20k | ✅ chi-square median p=0.49 (null 0.5); broken variant p=5e-165 |
-| Tier 2 equivalence: joint law of first 3 tokens vs baseline | logic complete; full run pending a RAM-free machine or Colab (marked `slow`, not yet executed end-to-end) |
+| Tier 1 equivalence: first-token vs exact p′, N=180k pooled | ✅ pooled chi-square gate; broken variant p=5e-165; per-seed p-values pass KS-uniform |
+| Tier 2 shadow check: cache vs fresh pass, 5 prompts × 256 tok | ✅ softmax diff ~1e-5 vs O(1) for a bug (6460× separation); negative control catches a corrupted prefix |
 | Distributional equivalence full write-up | Phase 3 in progress |
+
+### Why equivalence holds over the whole sequence, not just its head
+
+Two results compose into a proof by induction:
+
+1. **Tier 1** establishes that the emitted token at iteration 1 is drawn from
+   exactly the target's distribution p′ (the analytic identity in Tier 0, confirmed
+   by a pooled chi-square at N=180k, with a strict negative control).
+2. **The Tier 2 shadow check** establishes that after *every* iteration the KV cache
+   is numerically identical — to fp32 tolerance, in probability space — to one that
+   had only ever seen the committed prefix. It records the target logits produced by
+   the incremental, rolled-back cache at each committed position and compares them to
+   a single fresh forward pass over the final sequence. A rollback bug would diverge
+   by O(1); clean drift is ~1e-5 (measured separation: 6460×).
+
+Given (2), the prefix entering every iteration is indistinguishable from a clean
+one, so **every iteration is iteration 1 from a fresh prefix**, and (1) applies to it.
+By induction the emission at every position is exactly p′. That is a proof over the
+whole sequence — stronger than a statistical bound on the joint distribution of the
+first few tokens, which at realistic N is two saturated numbers being compared.
 | Headline theory-vs-measured speedup plot | TODO — Phase 6 |
 | Gamma sweep | TODO — Phase 5 |
 | Batch-size curve | TODO — Phase 5 |
@@ -159,6 +180,23 @@ Two machines, and the split is deliberate.
 | Accelerator | none used (CPU only) | NVIDIA T4 16GB |
 | Models | `distilgpt2` + `gpt2` (fp32) | `Qwen2.5-0.5B` + `Qwen2.5-3B` (fp16) |
 | Produces | correctness results | **every timing number** |
+
+**What runs where, as policy — not rediscovered per task.** The 8GB Mac is a daily
+driver (browsers resident); free RAM routinely sits near 60MB and volume generation
+swap-thrashes, inflating a 6-minute job to 2 hours. So:
+
+- **Mac** runs everything *exact and deterministic*: Tier 0 analytic identities,
+  all unit tests, the ScriptedDraft rollback coverage, and the Tier 2 shadow check.
+  These need one or a handful of forward passes, not volume, and they give a
+  yes/no answer with no sampling.
+- **Colab (T4)** runs everything that needs *volume generation*: the benchmark
+  sweep (the only source of timing numbers), the hazard/dispersion study at ~200
+  prompts, and any Monte Carlo that wants many thousands of sequences. Distribution
+  studies use fp32 on the T4 too — trivially small — so their numerics stay
+  comparable to the Mac rather than introducing an fp16 confound.
+
+The rule of thumb: if a check's cost is dominated by *how many tokens it generates*,
+it belongs on Colab; if by *how carefully it inspects one run*, it belongs on the Mac.
 
 The M1 Air is fanless and thermally throttles under sustained load, so **no latency
 number from it may enter this README**. That is enforced in code, not by

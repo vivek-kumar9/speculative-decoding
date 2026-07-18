@@ -62,8 +62,15 @@ def test_missing_config_lists_alternatives() -> None:
 
 
 class _FakeTokenizer:
-    def __init__(self, vocab: dict[str, int]) -> None:
+    def __init__(
+        self,
+        vocab: dict[str, int],
+        eos_token_id: int | None = None,
+        all_special_ids: list[int] | None = None,
+    ) -> None:
         self._vocab = vocab
+        self.eos_token_id = eos_token_id
+        self.all_special_ids = all_special_ids or []
 
     def get_vocab(self) -> dict[str, int]:
         return dict(self._vocab)
@@ -163,3 +170,56 @@ def test_real_dev_pair_shares_a_tokenizer() -> None:
     target = transformers.AutoTokenizer.from_pretrained(cfg.target_model)
     info = assert_tokenizer_compatible(draft, target)
     assert info["tokenizer_vocab_size"] == 50257
+
+
+# --------------------------------------------------------------------------
+# The mask floor must not swallow EOS -- and the dev pair cannot tell you
+# --------------------------------------------------------------------------
+#
+# On Qwen2.5 len(tokenizer) (includes added specials) and tokenizer.vocab_size
+# (excludes them) differ, and the specials -- including EOS -- live in the gap.
+# Masking at vocab_size masks EOS: generation never terminates, and every test
+# still passes because they all bound on max_new_tokens. gpt2 hides this: all three
+# numbers coincide at 50257. So these cases are synthetic, with the specials placed
+# in the gap deliberately.
+
+
+def _padded_tok(n_base: int, n_specials: int, model_pad: int):
+    """A tokenizer whose specials sit ABOVE the base vocab, like Qwen2.5.
+
+    get_vocab() returns base + specials (total n_base + n_specials), which is the
+    correct floor. tokenizer.vocab_size (the WRONG floor) would be n_base, below the
+    specials.
+    """
+    total = n_base + n_specials
+    vocab = {f"t{i}": i for i in range(total)}
+    special_ids = list(range(n_base, total))  # specials occupy the gap
+    tok = _FakeTokenizer(vocab, eos_token_id=n_base, all_special_ids=special_ids)
+    return tok, _FakeModel(total + model_pad)
+
+
+def test_mask_floor_includes_special_tokens() -> None:
+    """The floor is len(get_vocab()), which sits above every special. EOS is safe."""
+    tok, model = _padded_tok(n_base=100, n_specials=4, model_pad=8)
+    info = assert_tokenizer_compatible(tok, _FakeTokenizer(tok.get_vocab(),
+                                       eos_token_id=100, all_special_ids=[100, 101, 102, 103]),
+                                       model, model)
+    assert info["mask_id_floor"] == 104            # base + specials, NOT 100
+    assert info["mask_id_floor_source"] == "len(tokenizer.get_vocab())"
+    assert info["eos_token_id"] < info["mask_id_floor"]
+    assert info["max_special_id"] < info["mask_id_floor"]
+    assert info["vocab_padding"] == 8              # the 8 untrained rows above 104
+
+
+def test_floor_that_would_mask_eos_is_rejected() -> None:
+    """If a special (here EOS) lands at/above the floor, loading must fail loudly.
+
+    Constructed so get_vocab() does NOT include the specials -- i.e. someone used
+    the vocab_size-style count -- putting EOS at the floor. The guard must catch it.
+    """
+    vocab = {f"t{i}": i for i in range(100)}       # base only, specials NOT in vocab
+    tok = _FakeTokenizer(vocab, eos_token_id=100, all_special_ids=[100, 101])
+    model = _FakeModel(128)
+    with pytest.raises(TokenizerMismatch, match="never terminates"):
+        assert_tokenizer_compatible(tok, _FakeTokenizer(dict(vocab), eos_token_id=100,
+                                    all_special_ids=[100, 101]), model, model)

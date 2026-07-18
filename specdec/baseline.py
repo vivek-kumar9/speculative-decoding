@@ -56,6 +56,12 @@ class DecodeConfig:
     # should not grow a list per iteration, and only the Phase 6 distributional
     # analysis needs it.
     trace: bool = False
+    # Record the target's next-token logits at every committed position (speculative
+    # only). These are the logits the incremental, roll-back-able KV cache actually
+    # produced. Comparing them to a fresh full-sequence forward pass is the Tier 2
+    # "shadow check": if the cache was ever wrong, they diverge by O(1). Opt-in --
+    # the logit rows are large (V per committed token). See test_equivalence.py.
+    record_logits: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +86,10 @@ class DecodeResult:
     # Deliberately NOT in stats: it must not bloat every results JSON, and only
     # the Phase 6 distributional analysis consumes it.
     trace: list = field(default_factory=list)
+    # (num_emitted, vocab) target logits at each committed position, populated only
+    # when DecodeConfig.record_logits is set. Aligned so row k is the distribution
+    # that produced the emitted token at absolute position prompt_len + k.
+    committed_logits: torch.Tensor | None = None
 
     def text(self, tokenizer) -> list[str]:
         return tokenizer.batch_decode(self.new_tokens, skip_special_tokens=True)

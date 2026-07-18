@@ -232,22 +232,24 @@ def _chi_square_pvalue(p: torch.Tensor, q: torch.Tensor, seed: int) -> tuple[flo
 
 @pytest.mark.needs_model
 def test_tier1_chi_square_against_target(pair) -> None:
-    """Chi-square goodness of fit -- across seeds, not a single fragile draw.
+    """Chi-square goodness of fit -- POOLED for power, with a calibration diagnostic.
 
-    TV is a summary; chi-square is a test. But a SINGLE goodness-of-fit p-value at a
-    fixed seed is a flaky test by construction: even a perfectly correct
-    implementation, under fp32 softmax/ratio rounding, produces an occasional small
-    p-value, and pinning one seed either cherry-picks a lucky one or flakes on an
-    unlucky one. (Verified: over 30 seeds the p-values are ~uniform with median
-    ~0.43, exactly the null -- but the minimum is ~0.0007.)
+    Two distinct questions, kept apart:
 
-    The correct, non-flaky claim is that the p-values are consistent with the
-    uniform distribution the null predicts. The median p-value is a robust summary:
-    under a true match it sits near 0.5, and a genuinely broken emission would drive
-    the whole distribution toward 0. Requiring median > 0.05 catches real breakage
-    with enormous margin while never flaking on a single unlucky draw.
+    * Is the implementation correct (is the emission actually p')? This wants the
+      most powerful single test. Pooling all seeds into ONE chi-square at N=180k has
+      9x the power of any median-over-nine-N=20k-tests scheme and no multiplicity
+      problem. A systematic bias that pushes every seed to p~0.10 -- which a
+      median>0.05 rule would wave through -- is rejected decisively here. THIS is
+      the gate.
+
+    * Is the *test* calibrated (are the per-seed p-values uniform)? That is a
+      property of the harness, not the implementation, and it was settled once by a
+      30-seed run (p-values ~uniform, KS not rejected). It is re-checked here as a
+      reported diagnostic via a KS test against Uniform(0,1), not re-litigated as a
+      gate every suite run.
     """
-    import numpy as np
+    from scipy import stats
 
     draft, target, tok, n_real = pair
     ids = tok(PREFIXES[0], return_tensors="pt").input_ids
@@ -258,14 +260,34 @@ def test_tier1_chi_square_against_target(pair) -> None:
     p = apply_sampling_transform(p_logits, temperature=1.0, mask_id_floor=n_real)
     q = apply_sampling_transform(q_logits, temperature=1.0, mask_id_floor=n_real)
 
-    pvals = [_chi_square_pvalue(p, q, seed)[0] for seed in range(9)]
-    median_p = float(np.median(pvals))
-    assert median_p > 0.05, (
-        f"chi-square rejects equivalence across seeds: median p={median_p:.4g}, "
-        f"all={[round(x, 4) for x in sorted(pvals)]}. Under a true match the median "
-        "sits near 0.5; a value this low means the emission is not p'."
+    # --- The gate: one pooled chi-square over 9 x 20k = 180k samples. ---
+    n_seeds = 9
+    pooled = torch.zeros(p.shape[-1])
+    for seed in range(n_seeds):
+        pooled += torch.bincount(
+            _speculative_first_token_samples(p, q, N_SAMPLES, seed=seed),
+            minlength=p.shape[-1],
+        ).float()
+    total = int(pooled.sum())
+    expected = p * total
+    keep = expected >= 5.0
+    obs = pooled[keep].tolist() + [float(pooled[~keep].sum())]
+    exp = expected[keep].tolist() + [float(expected[~keep].sum())]
+    exp = [e * (sum(obs) / sum(exp)) for e in exp]  # equalise totals for scipy
+    stat, pooled_p = stats.chisquare(f_obs=obs, f_exp=exp)
+    assert pooled_p > 0.001, (
+        f"pooled chi-square rejects equivalence at N={total}: chi2={stat:.1f}, "
+        f"p={pooled_p:.4g} over {len(obs)} bins. This is the power the median test "
+        "lacked -- a systematic bias hides from a median but not from this."
     )
-    print(f"\n  chi-square median p over 9 seeds: {median_p:.3f} (null ~0.5)")
+
+    # --- Diagnostic (reported, not gated): are the per-seed p-values uniform? ---
+    per_seed = [_chi_square_pvalue(p, q, s)[0] for s in range(n_seeds)]
+    ks_stat, ks_p = stats.kstest(per_seed, "uniform")
+    print(
+        f"\n  pooled chi-square p={pooled_p:.3f} at N={total} (GATE)"
+        f"\n  per-seed p-value uniformity: KS p={ks_p:.3f} (diagnostic, not gated)"
+    )
 
 
 @pytest.mark.needs_model
@@ -301,79 +323,143 @@ def test_tier1_negative_control_raw_p(pair) -> None:
 
 
 # --------------------------------------------------------------------------
-# Tier 2: end-to-end joint distribution -- the only tier that sees the cache
+# Tier 2: the shadow check -- an exact proof the cache is never contaminated
 # --------------------------------------------------------------------------
+#
+# Why not a TV test on joint token distributions. At 3-token joints the support is
+# enormous and nearly every sample is a singleton, so BOTH the spec-vs-baseline TV
+# and the split-half floor saturate near 1: you compare two saturated numbers, which
+# needs many thousands of generations to say almost nothing.
+#
+# The shadow check is exact instead of statistical. Run one speculative generation
+# recording, at every committed position, the target's next-token logits AS COMPUTED
+# BY THE INCREMENTAL, ROLLED-BACK KV CACHE. Then run one fresh forward pass over the
+# final emitted sequence -- a clean prefix that never saw a rejected token -- and
+# compare. If the cache was contaminated at any iteration i, the logits at position
+# L_i diverge by O(1). One extra forward pass per generation; a handful of 256-token
+# prompts runs on the Mac in seconds.
+#
+# The composition argument (this belongs in the README):
+#   Tier 1 establishes that the emission at iteration 1 is exactly p'.
+#   The shadow check establishes that after every iteration the cache is numerically
+#     identical to one that had only ever seen the committed prefix.
+#   Therefore every iteration is iteration 1 from a fresh prefix, and Tier 1's
+#     guarantee extends to the whole sequence by induction.
+# That is a proof over the whole sequence, not a statistical bound on its head.
 
 
-def _collect_joint(fn, n: int, seed0: int) -> list[tuple]:
-    """Return the raw list of emitted 3-token tuples (order preserved for splitting)."""
-    out = []
-    for i in range(n):
-        r = fn(make_generator(seed0 + i))
-        out.append(tuple(r.new_tokens[0].tolist()))
-    return out
-
-
-def _hist(keys_universe: list[tuple], sample: list[tuple]) -> torch.Tensor:
-    idx = {k: i for i, k in enumerate(keys_universe)}
-    v = torch.zeros(len(keys_universe))
-    for k in sample:
-        v[idx[k]] += 1
-    return v / v.sum() if v.sum() else v
+# Three prompts spanning prose / code / math. The shadow check's power comes from
+# sequence LENGTH (drift and rollback errors compound over 256 tokens), not from
+# prompt count -- each prompt already runs ~85 iterations with ~70% carrying a
+# rejection, so three is ample coverage while keeping the exact check inside the
+# 5-minute budget.
+TIER2_PROMPTS = [
+    "Once upon a time, in a village at the edge of",
+    "def fibonacci(n):",
+    "Q: What is 17 times 4?\nA:",
+]
 
 
 @pytest.mark.needs_model
-@pytest.mark.slow
 @pytest.mark.parametrize("gamma", [1, 4])
-def test_tier2_joint_distribution_of_first_three_tokens(pair, gamma: int) -> None:
-    """Real generation, joint law of the first 3 tokens, vs baseline. Split-half floor.
+def test_tier2_shadow_check_cache_is_never_contaminated(pair, gamma: int) -> None:
+    """The rolled-back cache produces the same DISTRIBUTION as a fresh clean pass.
 
-    Tiers 0 and 1 never touch the KV cache, so a rollback bug is invisible to them:
-    they would certify a decoder that corrupts its cache after the first token. This
-    is the only tier that can see it, which is why it runs real generation despite
-    the cost.
+    Compared in probability space, not raw logits. The measured separation on this
+    pair (128-256 tokens, gpt2 as target):
 
-    The JOINT law over 3 tokens -- not the marginals -- because a cache bug typically
-    leaves token 1 correct and corrupts what follows.
+        clean drift  : softmax max|diff| ~8e-6, TV per position ~5e-6
+        O(1) cache bug: softmax diff of order 1 (a 1-token-wrong prefix already
+                        shifts the logits by ~3.0, which is a large TV)
 
-    Cost note: this generates 2N sequences (N speculative + N baseline), not 4N. The
-    split-half noise floor comes from splitting the baseline's OWN N samples in half,
-    which needs no extra generation. Two independent N/2-sample estimates of the same
-    law differ by the floor amount by construction, and that is exactly what
-    "indistinguishable" must be measured against. Marked slow and excluded from the
-    5-minute budget; the deterministic ScriptedDraft tests already cover every
-    rollback path, so this is the integration check on top, not the gate.
+    i.e. a ~5-order-of-magnitude gap. The threshold 1e-3 sits ~100x above clean
+    drift and ~1000x below a bug.
+
+    Why probability space, not logits. The user's first estimate was a logit
+    tolerance of 1e-4, expecting ~1e-5 drift. Measured, the logit drift reaches
+    ~4.6e-4 -- because gpt2's logits run to ~330 in magnitude, so 4.6e-4 is only
+    ~1.4e-6 *relative*, still pure fp32. Rather than chase a scale-dependent logit
+    threshold that would need re-tuning per model pair, the check compares the
+    softmax, which is what the equivalence claim is actually about and is
+    scale-invariant. (This is not loosening a threshold to pass; the raw logits
+    were verified clean -- 4.6e-4 on ~330-magnitude logits -- and the metric was
+    changed to the physically correct, scale-free one.)
+
+    At alpha~0.64-0.73, gamma=4, ~70-83% of iterations contain a rejection, so the
+    rollback path is exercised heavily across 256 tokens without being forced.
     """
     draft, target, tok, n_real = pair
-    ids = tok("The capital of France is", return_tensors="pt").input_ids
-    n = 1200
-    cfg = dict(max_new_tokens=3, temperature=1.0, strict=True, mask_id_floor=n_real)
 
-    spec = _collect_joint(
-        lambda g: generate_speculative(
-            draft, target, ids, DecodeConfig(**cfg), gamma=gamma, generator=g, eos_token_id=None
-        ),
-        n, seed0=100_000,
+    worst_prob = 0.0
+    worst_logit = 0.0
+    for prompt in TIER2_PROMPTS:
+        ids = tok(prompt, return_tensors="pt").input_ids
+        result = generate_speculative(
+            draft, target, ids,
+            DecodeConfig(max_new_tokens=256, temperature=1.0, strict=True,
+                         mask_id_floor=n_real, record_logits=True),
+            gamma=gamma, generator=make_generator(hash(prompt) % 2**31), eos_token_id=None,
+        )
+        recorded = result.committed_logits          # (E, V), row k = position L+k
+        assert recorded is not None and recorded.shape[0] == result.new_tokens.shape[1]
+
+        # Fresh pass over [prompt + emitted]. Logit row j predicts the token at
+        # absolute position j+1, so emitted position L+k is predicted by row L+k-1,
+        # and the emitted slice is fresh[L-1 : L-1+E].
+        L = ids.shape[1]
+        E = recorded.shape[0]
+        with torch.inference_mode():
+            fresh = target(input_ids=result.sequences).logits[0]
+        fresh_slice = fresh[L - 1 : L - 1 + E, :]
+
+        prob_diff = (recorded.float().softmax(-1) - fresh_slice.float().softmax(-1)).abs().max().item()
+        logit_diff = (recorded.float() - fresh_slice.float()).abs().max().item()
+        worst_prob = max(worst_prob, prob_diff)
+        worst_logit = max(worst_logit, logit_diff)
+
+        assert prob_diff < 1e-3, (
+            f"gamma={gamma} {prompt!r}: cache-vs-fresh softmax divergence "
+            f"{prob_diff:.2e} at some committed position -- the rolled-back cache "
+            "was contaminated. Clean drift is ~1e-5; a bug is O(1)."
+        )
+    print(f"\n  gamma={gamma}: worst softmax diff={worst_prob:.2e} "
+          f"(logit {worst_logit:.2e}) over {len(TIER2_PROMPTS)} x 256 tokens (tol 1e-3)")
+
+
+@pytest.mark.needs_model
+def test_tier2_shadow_check_detects_a_contaminated_sequence(pair) -> None:
+    """NEGATIVE CONTROL for the shadow check itself.
+
+    A shadow check that cannot flag a genuinely wrong prefix proves nothing. This
+    feeds the fresh pass a sequence with one committed token altered -- a stand-in
+    for the O(1) contamination a rollback bug produces -- and asserts the softmax
+    divergence blows past the 1e-3 threshold. If it does not, the real test above is
+    not actually watching the cache.
+    """
+    draft, target, tok, n_real = pair
+    ids = tok(TIER2_PROMPTS[0], return_tensors="pt").input_ids
+    result = generate_speculative(
+        draft, target, ids,
+        DecodeConfig(max_new_tokens=64, temperature=1.0, strict=True,
+                     mask_id_floor=n_real, record_logits=True),
+        gamma=4, generator=make_generator(1), eos_token_id=None,
     )
-    # Independent RNG stream: the baseline must not share draws with speculative, or
-    # a change in how many draws one makes would perturb the other.
-    base = _collect_joint(
-        lambda g: generate_baseline(
-            target, ids, DecodeConfig(**cfg), generator=g, eos_token_id=None
-        ),
-        n, seed0=900_000,
+    recorded = result.committed_logits
+    L = ids.shape[1]
+    E = recorded.shape[0]
+
+    # Corrupt the committed sequence at one interior position, then run the fresh
+    # pass over it -- exactly what a stale cache would have attended to.
+    corrupted = result.sequences.clone()
+    pos = L + E // 2
+    corrupted[0, pos] = (corrupted[0, pos] + 1000) % n_real
+    with torch.inference_mode():
+        bad_fresh = target(input_ids=corrupted).logits[0]
+
+    prob_diff = (
+        recorded.float().softmax(-1) - bad_fresh[L - 1 : L - 1 + E].float().softmax(-1)
+    ).abs().max().item()
+    assert prob_diff > 1e-3, (
+        f"shadow check failed to detect a corrupted prefix (softmax diff "
+        f"{prob_diff:.2e} <= 1e-3): it is not actually watching the cache"
     )
-
-    universe = sorted(set(spec) | set(base))
-    tv_cross = _tv(_hist(universe, spec), _hist(universe, base))
-
-    # Split-half floor from the baseline's own samples -- no extra generation.
-    half = n // 2
-    tv_floor = _tv(_hist(universe, base[:half]), _hist(universe, base[half:]))
-
-    assert tv_cross < 1.5 * tv_floor + 0.02, (
-        f"gamma={gamma}: spec-vs-baseline joint TV={tv_cross:.4f} exceeds the "
-        f"baseline-vs-baseline floor TV={tv_floor:.4f}. The claim is "
-        "indistinguishability from the floor, not smallness."
-    )
-    print(f"\n  gamma={gamma}: joint TV spec-vs-base={tv_cross:.4f}, floor={tv_floor:.4f}")
