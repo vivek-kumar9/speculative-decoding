@@ -1,0 +1,30 @@
+{
+  "clean_chunk_order_floor": 2.0235776901245117e-05,
+  "tau_multiple": 20.0,
+  "tau": 0.00040471553802490234,
+  "calibration_device": "cpu",
+  "calibration_dtype": "torch.float32",
+  "calibration_tokens": 64,
+  "test_device": "cpu",
+  "test_dtype": "torch.float32",
+  "gamma": 1,
+  "max_new_tokens": 256,
+  "worst_softmax_diff": 9.98377799987793e-06,
+  "passed": true,
+  "per_prompt": [
+    {
+      "prompt": "Once upon a time, in a village at the ed",
+      "worst_diff": 8.344650268554688e-06
+    },
+    {
+      "prompt": "def fibonacci(n):",
+      "worst_diff": 8.434057235717773e-06
+    },
+    {
+      "prompt": "Q: What is 17 times 4?\nA:",
+      "worst_diff": 9.98377799987793e-06
+    }
+  ],
+  "publishable": false,
+  "timing": false
+}

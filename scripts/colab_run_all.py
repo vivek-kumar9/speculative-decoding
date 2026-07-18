@@ -5,8 +5,13 @@ the benchmark machine needs a single paste.
 
     python scripts/colab_run_all.py --stage env       # versions, GPU, runtime tag
     python scripts/colab_run_all.py --stage padding   # vocab-padding mass + KV/token
+    python scripts/colab_run_all.py --stage shadow    # Tier 2 shadow check on Qwen fp16
     python scripts/colab_run_all.py --stage hazard    # dispersion study, ~200 prompts
     python scripts/colab_run_all.py --stage all
+
+The shadow stage recalibrates tau LIVE on Qwen/fp16 (never the Mac's fp32 value) and
+records the device/dtype it measured on -- the fp16-on-Colab trap is guarded, not
+assumed. It is not a distribution study (it is exact), so it is not tagged as one.
 
 Every stage records COLAB_RELEASE_TAG and writes JSON under results/. Distribution
 studies run in fp32 (trivially small for these models) so their numerics stay
@@ -169,6 +174,41 @@ def stage_hazard(n_prompts: int = 200, gammas=(4, 6)) -> dict:
     return out
 
 
+def stage_shadow(gammas=(1, 4)) -> dict:
+    """Tier 2 shadow check on the REAL benchmark pair (Qwen, fp16, T4).
+
+    The Mac runs the shadow check on gpt2/fp32; this runs it on Qwen/fp16 to validate
+    the actual benchmark cache under the actual dtype. tau is calibrated LIVE here --
+    never the Mac's fp32 value -- and the provenance JSON records the device and dtype
+    it was measured on, so the recalibration is provable rather than assumed.
+    """
+    sys.path.insert(0, str(RESULTS.parent))
+    from specdec.models import load_pair
+    from specdec.shadow import shadow_check
+
+    pair = load_pair("bench-t4")            # Qwen, fp16, cuda
+    prompts = [
+        "The history of the Roman Empire began",
+        "def fibonacci(n):",
+        "Q: What is 17 times 4?\nA:",
+    ]
+    out = {"colab_release_tag": os.environ.get("COLAB_RELEASE_TAG"), **_env(), "by_gamma": {}}
+    for g in gammas:
+        prov = shadow_check(pair.draft, pair.target, pair.tokenizer, prompts,
+                            gamma=g, mask_id_floor=pair.mask_id_floor, max_new_tokens=256)
+        out["by_gamma"][str(g)] = prov
+        print(f"gamma={g}: floor={prov['clean_chunk_order_floor']:.2e} tau={prov['tau']:.2e} "
+              f"worst={prov['worst_softmax_diff']:.2e} passed={prov['passed']} "
+              f"on {prov['test_device']}/{prov['test_dtype']}")
+        if not prov["passed"]:
+            raise AssertionError(
+                f"Qwen shadow check FAILED at gamma={g}: worst {prov['worst_softmax_diff']:.2e} "
+                f">= tau {prov['tau']:.2e}. The rolled-back cache is contaminated on fp16."
+            )
+    (RESULTS / "shadow_check_qwen_colab.json").write_text(json.dumps(out, indent=2))
+    return out
+
+
 def _load_prompts(n: int) -> list[str]:
     """~n prompts pooled across the four domain files in benchmarks/prompts/."""
     base = RESULTS.parent / "benchmarks" / "prompts"
@@ -190,7 +230,7 @@ def _load_prompts(n: int) -> list[str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", choices=["env", "padding", "hazard", "all"], default="env")
+    ap.add_argument("--stage", choices=["env", "padding", "shadow", "hazard", "all"], default="env")
     ap.add_argument("--n-prompts", type=int, default=200)
     args = ap.parse_args()
 
@@ -200,6 +240,8 @@ def main() -> None:
         stage_env()
     if args.stage in ("padding", "all"):
         stage_padding()
+    if args.stage in ("shadow", "all"):
+        stage_shadow()
     if args.stage in ("hazard", "all"):
         stage_hazard(n_prompts=args.n_prompts)
     print(f"\ndone in {time.time() - t0:.1f}s")

@@ -389,65 +389,57 @@ def _chunked_pass_logits(target, seq: torch.Tensor, chunk: int) -> torch.Tensor:
 
 
 @pytest.fixture(scope="module")
-def shadow_tau(pair):
-    """Pair-calibrated tolerance for the shadow check. NOT a hardcoded constant.
+def shadow_cal(pair):
+    """Live-calibrated tolerance + provenance for the shadow check.
 
-    The tolerance must scale with the pair and dtype. gpt2 in fp32 drifts ~3e-5
-    (softmax) between chunkings; Qwen2.5-3B in fp16 on the T4 will drift far more,
-    because fp16 has ~1e-3 relative epsilon versus fp32's ~1e-7. A fixed 1e-3 that
-    is a 100x margin on gpt2 could be *below* Qwen's clean fp16 floor -- the exact
-    shape of bug that passes on the Mac and fails silently on Colab.
-
-    So calibrate: measure the clean chunk-order floor on a real committed sequence
-    (token-by-token vs single pass -- the maximal chunking difference, hence a
-    conservative floor), and set tau = 20 x that. The real rolled-back drift uses
-    coarser chunks than token-by-token, so it sits comfortably under the floor,
-    while a bug is O(1), thousands of times above. Same self-calibrating structure
-    as the Tier 1 TV noise floor.
+    Delegates to specdec.shadow.calibrate_tau so the Mac test and the Colab stage
+    share ONE calibration path. The tolerance is measured live from the loaded target
+    every run and never persisted: a tau from gpt2/fp32 (~5e-4) must never gate a
+    Qwen/fp16 run, where the clean floor is far larger (fp16 relative epsilon ~1e-3
+    vs fp32's ~1e-7). The returned dict records the device and dtype it was measured
+    on so the frozen-tau trap is checkable, not just asserted in prose.
     """
-    draft, target, tok, n_real = pair
-    ids = tok("The history of the Roman Empire began", return_tensors="pt").input_ids
-    # 64 tokens is plenty: chunk-order drift is a per-position numerical property, not
-    # something that needs a long sequence to surface, and token-by-token calibration
-    # costs one forward pass per token, so keeping it short protects the 5-min budget.
-    seq = generate_speculative(
-        draft, target, ids,
-        DecodeConfig(max_new_tokens=64, temperature=1.0, strict=True, mask_id_floor=n_real),
-        gamma=4, generator=make_generator(4242), eos_token_id=None,
-    ).sequences
+    from specdec.shadow import calibrate_tau
 
-    single = _single_pass_logits(target, seq).softmax(-1)
-    chunked = _chunked_pass_logits(target, seq, chunk=1).softmax(-1)
-    floor = (single - chunked).abs().max().item()
-    tau = 20.0 * max(floor, 1e-7)     # 1e-7 guards a degenerate bit-identical floor
-    print(f"\n  shadow-check tau calibrated: clean floor={floor:.2e}, tau=20x={tau:.2e}")
-    return tau
+    draft, target, tok, n_real = pair
+    cal = calibrate_tau(target, tok, n_real, draft, calib_tokens=64)
+    print(f"\n  shadow tau (live): floor={cal['clean_chunk_order_floor']:.2e} "
+          f"tau={cal['tau']:.2e} on {cal['calibration_device']}/{cal['calibration_dtype']}")
+    return cal
 
 
 @pytest.mark.needs_model
 @pytest.mark.parametrize("gamma", [1, 4])
-def test_tier2_shadow_check_cache_is_never_contaminated(pair, gamma, shadow_tau) -> None:
-    """EVERY committed position matches a clean fresh pass, to the calibrated tau.
+def test_tier2_shadow_check_cache_is_never_contaminated(pair, gamma, shadow_cal) -> None:
+    """EVERY committed position matches a clean fresh pass, to the live-calibrated tau.
 
     Per-position, not just the aggregate max -- the induction argument is
     per-position ("after iteration i the cache is clean, so emission i+1 is p'"), so
-    the assertion has to be that *each* committed position is clean, and the
-    negative control has to show the check localises a fault to the right position.
-    (max < tau is exactly "all positions < tau", but the per-position diffs are
-    computed and the worst reported so a single bad position cannot hide.)
+    each committed position must be clean, and the negative control (below) shows the
+    check localises a fault to the right position.
 
-    Compared in probability space, which is scale-invariant and is what the
-    equivalence claim is actually about. The raw logits were separately verified
-    clean (~4.6e-4 on gpt2's ~330-magnitude logits, i.e. ~1.4e-6 relative); the
-    metric is softmax because that does not need re-tuning per pair, and the
-    threshold is pair-calibrated (see shadow_tau) rather than a gpt2 constant.
-
-    At alpha~0.64-0.73, gamma=4, ~70-83% of iterations contain a rejection, so the
-    rollback path is exercised heavily across 256 tokens without being forced.
+    The tolerance is calibrated live from the loaded target and the calibration
+    device/dtype are asserted to match the tested generation's -- guarding the
+    frozen-tau trap where a gpt2/fp32 tau silently gates a Qwen/fp16 run. Provenance
+    (device, dtype, floor, tau, worst diff) is written to results/ so a run leaves
+    proof it recalibrated live.
     """
+    import json
+    from pathlib import Path
+
     draft, target, tok, n_real = pair
+    tau = shadow_cal["tau"]
+
+    # The frozen-tau guard: calibration regime must equal the test regime.
+    test_dev = str(next(target.parameters()).device)
+    test_dt = str(next(target.parameters()).dtype)
+    assert shadow_cal["calibration_device"] == test_dev and shadow_cal["calibration_dtype"] == test_dt, (
+        f"tau calibrated on {shadow_cal['calibration_device']}/{shadow_cal['calibration_dtype']} "
+        f"but generation runs on {test_dev}/{test_dt} -- the fp16-on-Colab trap."
+    )
 
     worst = 0.0
+    per_prompt = []
     for prompt in TIER2_PROMPTS:
         ids = tok(prompt, return_tensors="pt").input_ids
         result = generate_speculative(
@@ -465,20 +457,30 @@ def test_tier2_shadow_check_cache_is_never_contaminated(pair, gamma, shadow_tau)
         fresh_slice = _single_pass_logits(target, result.sequences)[L - 1 : L - 1 + E]
 
         per_pos = (recorded.float().softmax(-1) - fresh_slice.softmax(-1)).abs().amax(dim=-1)
-        bad = (per_pos >= shadow_tau).nonzero().flatten().tolist()
+        bad = (per_pos >= tau).nonzero().flatten().tolist()
         worst = max(worst, per_pos.max().item())
+        per_prompt.append({"prompt": prompt[:40], "worst_diff": per_pos.max().item()})
         assert not bad, (
             f"gamma={gamma} {prompt!r}: {len(bad)} committed position(s) exceed "
-            f"tau={shadow_tau:.2e} (first at emitted index {bad[:3]}, "
+            f"tau={tau:.2e} (first at emitted index {bad[:3]}, "
             f"diff={per_pos[bad[0]].item():.2e}) -- the rolled-back cache was "
             "contaminated there."
         )
+
+    # Provenance: proof the tau was live and matched, written where a run can be read.
+    out = Path(__file__).resolve().parent.parent / "results"
+    out.mkdir(exist_ok=True)
+    (out / f"shadow_check_dev_cpu_gamma{gamma}.json").write_text(json.dumps({
+        **shadow_cal, "test_device": test_dev, "test_dtype": test_dt, "gamma": gamma,
+        "max_new_tokens": 256, "worst_softmax_diff": worst, "passed": worst < tau,
+        "per_prompt": per_prompt, "publishable": False, "timing": False,
+    }, indent=2))
     print(f"\n  gamma={gamma}: worst per-position softmax diff={worst:.2e} "
-          f"(tau={shadow_tau:.2e}) over {len(TIER2_PROMPTS)} x 256 tokens")
+          f"(tau={tau:.2e}) over {len(TIER2_PROMPTS)} x 256 tokens")
 
 
 @pytest.mark.needs_model
-def test_tier2_shadow_check_localises_a_fault(pair, shadow_tau) -> None:
+def test_tier2_shadow_check_localises_a_fault(pair, shadow_cal) -> None:
     """NEGATIVE CONTROL with LOCALISATION -- what actually closes the induction.
 
     Detection is not enough: a check that fires when *some* position diverges could
@@ -494,6 +496,7 @@ def test_tier2_shadow_check_localises_a_fault(pair, shadow_tau) -> None:
     fault localised at i+1.
     """
     draft, target, tok, n_real = pair
+    tau = shadow_cal["tau"]
     ids = tok(TIER2_PROMPTS[0], return_tensors="pt").input_ids
     result = generate_speculative(
         draft, target, ids,
@@ -525,15 +528,15 @@ def test_tier2_shadow_check_localises_a_fault(pair, shadow_tau) -> None:
 
     per_pos = (recorded.softmax(-1) - bad_fresh.softmax(-1)).abs().amax(dim=-1)
 
-    assert per_pos[: m + 1].max().item() < shadow_tau, (
+    assert per_pos[: m + 1].max().item() < tau, (
         f"positions before the injected fault at emitted index {m} are not clean "
-        f"(max {per_pos[: m + 1].max().item():.2e} >= tau {shadow_tau:.2e}): the "
+        f"(max {per_pos[: m + 1].max().item():.2e} >= tau {tau:.2e}): the "
         "check does not localise, so it cannot certify the induction's clean prefix."
     )
-    assert per_pos[m + 1].item() > shadow_tau, (
+    assert per_pos[m + 1].item() > tau, (
         f"the fault at emitted index {m} did not surface at position {m + 1} "
-        f"(diff {per_pos[m + 1].item():.2e} <= tau {shadow_tau:.2e}): the check is "
+        f"(diff {per_pos[m + 1].item():.2e} <= tau {tau:.2e}): the check is "
         "not actually watching that position."
     )
     print(f"\n  localisation: clean <= idx {m} (max {per_pos[:m+1].max().item():.2e}), "
-          f"fault at idx {m+1} (diff {per_pos[m+1].item():.2e}), tau {shadow_tau:.2e}")
+          f"fault at idx {m+1} (diff {per_pos[m+1].item():.2e}), tau {tau:.2e}")
