@@ -9,20 +9,20 @@
   "test_dtype": "torch.float32",
   "gamma": 4,
   "max_new_tokens": 256,
-  "worst_softmax_diff": 7.987022399902344e-06,
+  "worst_softmax_diff": 8.285045623779297e-06,
   "passed": true,
   "per_prompt": [
     {
       "prompt": "Once upon a time, in a village at the ed",
-      "worst_diff": 7.987022399902344e-06
+      "worst_diff": 6.67572021484375e-06
     },
     {
       "prompt": "def fibonacci(n):",
-      "worst_diff": 7.927417755126953e-06
+      "worst_diff": 8.285045623779297e-06
     },
     {
       "prompt": "Q: What is 17 times 4?\nA:",
-      "worst_diff": 7.18235969543457e-06
+      "worst_diff": 7.644295692443848e-06
     }
   ],
   "publishable": false,

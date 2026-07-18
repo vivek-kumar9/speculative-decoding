@@ -252,14 +252,24 @@ def run_batch_ablation(pair, device, domain="prose", gamma=4,
                 # total emitted tokens across the batch / wall time
                 base_tps.add((rb.new_tokens != pad).sum().item() / bt)
                 spec_tps.add((rs.new_tokens != pad).sum().item() / st)
+
+        # Separate profiling pass (syncs perturb absolute timing): what fraction of
+        # per-iteration wall-clock is the hole-free cache gather? The gather scales with
+        # B and length -- the SAME direction as the compute-bound decay -- so the decay
+        # curve is only interpretable with this fraction visible and separable.
+        rp = generate_speculative_batched(pair.draft, pair.target, ids, mask, cfg, gamma=gamma,
+                                          generator=make_generator(1234), eos_token_id=eos,
+                                          pad_token_id=pad, profile=True)
         out[f"B{B}"] = {
             "batch_size": B,
             "baseline_tokens_per_s": base_tps.to_dict(),
             "speculative_tokens_per_s": spec_tps.to_dict(),
             "speedup_median": spec_tps.median / base_tps.median if base_tps.median else float("nan"),
+            "gather_fraction_of_iteration": rp.stats["gather_fraction"],
             "peak_memory_bytes": peak_memory_bytes(device),
         }
-        print(f"  B={B}: speedup={out[f'B{B}']['speedup_median']:.2f}")
+        print(f"  B={B}: speedup={out[f'B{B}']['speedup_median']:.2f} "
+              f"gather_frac={rp.stats['gather_fraction']:.1%}")
     return out
 
 
@@ -298,7 +308,12 @@ def main() -> None:
     calib = render(load_prompts("prose", 1)[0], pair.tokenizer, chat_template=False).to(pair.device)
     result["c"] = measure_cost_ratio(pair.draft, pair.target, calib, pair.device,
                                      warmup=warmup, repeats=repeats)
-    print(f"c (draft/target forward cost) = {result['c']['c_measured']:.4f}")
+    _c = result["c"]
+    print(f"c (draft/target forward cost) = {_c['c_measured']:.4f} "
+          f"(IQR {_c['c_iqr']:.4f}, p90 {_c['c_p90']:.4f})")
+    if _c["c_measured"] > 0.3:
+        print(f"!! c={_c['c_measured']:.3f} is HIGH -- expected ~0.1 for Qwen 0.5B/3B. "
+              "A near-equal-size artifact would change the speedup story; check the pair.")
 
     # Chat-template common-mode FIRST -- fail fast on the assumption downstream rests on.
     if "chat_template_common_mode" not in result:

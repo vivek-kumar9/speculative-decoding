@@ -94,17 +94,21 @@ def measure_cost_ratio(draft_model, target_model, input_ids, device,
         with torch.inference_mode():
             model(input_ids=input_ids, use_cache=False)
 
-    draft_t, target_t = Timing(), Timing()
+    draft_t, target_t, c_ratio = Timing(), Timing(), Timing()
     for i in range(warmup + repeats):
+        # Interleave draft/target so shared-GPU clock drift is common-mode in the ratio.
         _, dt = time_region(device, lambda: _fwd(draft_model))
         _, tt = time_region(device, lambda: _fwd(target_model))
         if i >= warmup:
             draft_t.add(dt)
             target_t.add(tt)
-    c = draft_t.median / target_t.median if target_t.median else float("nan")
+            c_ratio.add(dt / tt if tt else float("nan"))
     return {
-        "c_measured": c,
+        "c_measured": c_ratio.median,          # median of per-repeat draft/target ratios
+        "c_iqr": c_ratio.iqr,
+        "c_p90": c_ratio.percentile(90),
         "draft_forward_median_s": draft_t.median,
         "target_forward_median_s": target_t.median,
-        "note": "c = draft/target single-forward cost ratio, measured not assumed",
+        "note": "c = per-repeat draft/target single-forward cost ratio, median +/- IQR, "
+                "measured not assumed. Interleaved so GPU clock drift is common-mode.",
     }

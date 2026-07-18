@@ -31,12 +31,14 @@ at ``committed - 1`` every iteration and re-align with a single shared index.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Any
 
 import torch
 
 from .baseline import DecodeConfig, DecodeResult
 from .cache import KVCache
+from .device import sync
 from .sampling import acceptance_prob, apply_sampling_transform, residual_probs, sample_from_probs
 
 
@@ -77,6 +79,17 @@ class BatchStats:
     accepted: int = 0
     emitted_per_row: list | None = None
     target_forward_passes: int = 0
+    # Gather-profiling (only populated when profile=True): the per-iteration hole-free
+    # cache re-alignment is a full KV gather whose cost scales with B and sequence
+    # length -- the SAME direction as the compute-bound decay the batch ablation
+    # measures. Timing it separately lets the decay curve be read with this
+    # implementation overhead visible and separable, not silently confounded.
+    gather_seconds: float = 0.0
+    iteration_seconds: float = 0.0
+
+    @property
+    def gather_fraction(self) -> float:
+        return self.gather_seconds / self.iteration_seconds if self.iteration_seconds else float("nan")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +101,9 @@ class BatchStats:
             "acceptance_rate_alpha": self.accepted / self.evaluated if self.evaluated else float("nan"),
             "target_forward_passes": self.target_forward_passes,
             "emitted_per_row": self.emitted_per_row,
+            "gather_seconds": self.gather_seconds,
+            "iteration_seconds": self.iteration_seconds,
+            "gather_fraction": self.gather_fraction,
         }
 
 
@@ -96,13 +112,18 @@ def generate_speculative_batched(
     draft_model, target_model, input_ids: torch.Tensor, attention_mask: torch.Tensor | None,
     config: DecodeConfig, gamma: int = 4, generator: torch.Generator | None = None,
     eos_token_id: int | None = None, pad_token_id: int | None = None,
-    record_logits: bool = False,
+    record_logits: bool = False, profile: bool = False,
 ) -> DecodeResult:
     """Speculative decoding for a batch with per-row ragged acceptance.
 
     ``input_ids`` is ``(B, L)`` LEFT-padded; ``attention_mask`` (defaults all-real)
     marks real tokens. Emits each row's own target distribution. ``new_tokens`` is
     ``(B, max_emitted)`` right-padded with ``pad_token_id``.
+
+    ``profile=True`` syncs around the cache-gather and the whole iteration and records
+    ``gather_fraction`` -- how much of per-iteration wall-clock the hole-free rollback
+    costs. Use it in a SEPARATE pass (the syncs perturb absolute timing); the fraction
+    is what disambiguates gather overhead from the fundamental compute-bound decay.
     """
     device = input_ids.device
     B = input_ids.shape[0]
@@ -138,6 +159,9 @@ def generate_speculative_batched(
 
     while not _all_done():
         stats.iterations += 1
+        if profile:
+            sync(device)
+            _it0 = perf_counter()
         last_tok = torch.tensor([[c[-1]] for c in committed], device=device)   # (B,1)
 
         # ---- 1. Draft gamma tokens; then process the last (no ragged lag) ----
@@ -210,9 +234,18 @@ def generate_speculative_batched(
             idx_t[b, Cnew - kb:] = torch.arange(start_t, start_t + kb, device=device)
             idx_d[b, Cnew - kb:] = torch.arange(start_d, start_d + kb, device=device)
             new_mask[b, Cnew - kb:] = 1
+        if profile:
+            sync(device)
+            _g0 = perf_counter()
         _gather_along_time(target_cache.cache, idx_t)
         _gather_along_time(draft_cache.cache, idx_d)
+        if profile:
+            sync(device)
+            stats.gather_seconds += perf_counter() - _g0
         cache_mask = new_mask
+        if profile:
+            sync(device)
+            stats.iteration_seconds += perf_counter() - _it0
 
     # ---- assemble right-padded (B, max_emitted) new tokens ----
     emitted = [committed[b][prompt_len[b]:] for b in range(B)]

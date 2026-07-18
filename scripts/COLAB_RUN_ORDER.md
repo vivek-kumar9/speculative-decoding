@@ -43,9 +43,23 @@ Gate: the memorization numbers you need beside each per-domain α before trustin
 ```python
 !cd /content/specdec && python benchmarks/run_bench.py --config bench-t4 --resume
 ```
-Produces the publishable numbers: c (measure it; ~0.1 expected on Qwen 0.5B/3B fp16 —
-flag if much higher), per-domain α with tokens/sec + speedup, latency p50/p90/p99,
-TTFT, accepted-length histograms, peak memory, and the batch-size speedup-decay curve.
+Produces the publishable numbers. This cell prints, and the JSON records:
+
+- **`COLAB_RELEASE_TAG`** and the full provenance block (GPU, driver, torch, cuda,
+  attn_impl, commit SHA, mask floor).
+- **c with IQR and p90** — `c (draft/target forward cost) = X (IQR .., p90 ..)`.
+  ~0.1 is expected on Qwen 0.5B/3B fp16; the cell prints a loud flag if c > 0.3
+  (a near-equal-size artifact would change the speedup story and the theory plot).
+- **`gather_fraction_of_iteration` per B** — `B=32: speedup=.. gather_frac=X%`. The
+  hole-free cache re-alignment scales with B and length, the same direction as the
+  compute-bound decay, so the decay curve is only interpretable with this visible: if
+  it stays a few percent, the curve is clean; if it grows with B, the decay carries
+  that caveat. (Dev-CPU smoke: ~1.5%, flat across B — the real check is B=32 on the T4.)
+- per-domain α with tokens/sec + speedup, latency p50/p90/p99, TTFT, accepted-length
+  histograms, peak memory, and the batch-size speedup curve over B ∈ {1,2,4,8,16,32}.
+
+Read each per-domain α beside its `results/surprisal_qwen_colab.json` entry (Cell C) —
+especially `prose`, whose `probe_strength` marks it a gross-memorization tripwire only.
 `--resume` checkpoints per config (free sessions get preempted). Writes
 `results/bench_bench-t4.json`.
 

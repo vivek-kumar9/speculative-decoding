@@ -148,6 +148,42 @@ def test_batched_per_row_eos_does_not_corrupt_others(pair) -> None:
 
 
 @pytest.mark.needs_model
+def test_batched_padding_does_not_affect_a_short_row(pair) -> None:
+    """A heavily left-padded short row must equal that prompt run ALONE, unpadded.
+
+    The batched shadow check compares batched-recorded logits against a fresh pass,
+    but if that fresh reference shared the same left-padding, a systematic padding bug
+    (pad tokens leaking through attention, a position_ids off-by-one at the pad
+    boundary) could corrupt both identically and pass -- the same blindness the earlier
+    held-out reference had to uniform contamination, one level down.
+
+    So this compares the batched short row against the GENUINELY UNPADDED single-row
+    decoder (confirmed: specdec.speculative uses no attention_mask/position_ids). The
+    short prompt is batched with a much longer one, forcing maximal left-padding on it;
+    its output must be byte-identical to running it alone.
+    """
+    draft, target, tok, n_real = pair
+    short, long = "Hi", ("In a hole in the ground there lived a hobbit who very much "
+                         "enjoyed a second breakfast and a warm fire and")
+    cfg = dict(max_new_tokens=20, temperature=0.0, mask_id_floor=n_real)
+
+    ref = generate_speculative(draft, target, tok(short, return_tensors="pt").input_ids,
+                               DecodeConfig(strict=True, **cfg), gamma=4,
+                               eos_token_id=None).new_tokens[0].tolist()
+    enc = tok([short, long], return_tensors="pt", padding=True, padding_side="left")
+    n_pad = int((enc.attention_mask[0] == 0).sum())
+    assert n_pad > 5, "test setup: the short row should be heavily left-padded"
+    rb = generate_speculative_batched(draft, target, enc.input_ids, enc.attention_mask,
+                                      DecodeConfig(**cfg), gamma=4, eos_token_id=None,
+                                      pad_token_id=tok.eos_token_id)
+    assert rb.new_tokens[0].tolist() == ref, (
+        f"{n_pad} left-pad tokens changed the short row's output -- padding leaks into "
+        f"committed tokens.\n  unpadded: {tok.decode(ref)!r}\n  padded:   "
+        f"{tok.decode(rb.new_tokens[0].tolist())!r}"
+    )
+
+
+@pytest.mark.needs_model
 def test_batched_single_row_matches_unbatched(pair) -> None:
     """B=1 through the batched path must equal the plain single-row decoder.
 
