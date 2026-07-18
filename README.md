@@ -177,7 +177,7 @@ first few tokens, which at realistic N is two saturated numbers being compared.
 | Contamination probe (per-domain surprisal) | tool + Mac methodology ✅; Qwen numbers via Colab `--stage surprisal` |
 | Headline theory-vs-measured speedup plot | TODO — Phase 6 |
 | Gamma sweep | TODO — Phase 5 |
-| Batch-size curve | TODO — Phase 5 |
+| Batched ragged-acceptance decoder + per-row shadow gate | ✅ built & gated (greedy==single-row, no cross-row leakage); curve on Colab |
 | Measured α per domain | TODO — Phase 5 |
 | Measured c | TODO — Phase 4 (harness) |
 

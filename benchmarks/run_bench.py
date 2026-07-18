@@ -217,6 +217,59 @@ def run_config(pair, device, domain, gamma, temperature, n_prompts=12, chat_temp
     }
 
 
+def run_batch_ablation(pair, device, domain="prose", gamma=4,
+                       batch_sizes=(1, 2, 4, 8, 16, 32),
+                       warmup=WARMUP, repeats=REPEATS, max_new=MAX_NEW) -> dict:
+    """Speedup vs batch size -- the ablation that separates this from a reimplementation.
+
+    Speculative decoding's advantage shrinks as B grows: at B=1 the target forward is
+    memory-bandwidth-bound and the extra draft tokens are nearly free; as B grows the
+    forward becomes compute-bound and rejected draft work (ragged across the batch)
+    starts to cost. Times the batched speculative decoder against the batched baseline
+    at each B, both interleaved. Uses the correct ragged-acceptance batched decoder.
+    """
+    from specdec.speculative_batched import generate_baseline_batched, generate_speculative_batched
+
+    all_prompts = load_prompts(domain, max(batch_sizes))
+    eos, pad = pair.eos_token_id, pair.eos_token_id
+    out = {}
+    for B in batch_sizes:
+        prompts = (all_prompts * ((B // len(all_prompts)) + 1))[:B]
+        enc = pair.tokenizer([render_text(t, pair.tokenizer) for t in prompts],
+                             return_tensors="pt", padding=True, padding_side="left")
+        ids, mask = enc.input_ids.to(device), enc.attention_mask.to(device)
+        cfg = pair.decode_config(max_new_tokens=max_new, temperature=1.0)
+        base_tps, spec_tps = Timing(), Timing()
+        reset_peak_memory(device)
+        for rep in range(warmup + repeats):
+            rb, bt = time_region(device, lambda: generate_baseline_batched(
+                pair.target, ids, mask, cfg, generator=make_generator(1234),
+                eos_token_id=eos, pad_token_id=pad))
+            rs, st = time_region(device, lambda: generate_speculative_batched(
+                pair.draft, pair.target, ids, mask, cfg, gamma=gamma,
+                generator=make_generator(1234), eos_token_id=eos, pad_token_id=pad))
+            if rep >= warmup:
+                # total emitted tokens across the batch / wall time
+                base_tps.add((rb.new_tokens != pad).sum().item() / bt)
+                spec_tps.add((rs.new_tokens != pad).sum().item() / st)
+        out[f"B{B}"] = {
+            "batch_size": B,
+            "baseline_tokens_per_s": base_tps.to_dict(),
+            "speculative_tokens_per_s": spec_tps.to_dict(),
+            "speedup_median": spec_tps.median / base_tps.median if base_tps.median else float("nan"),
+            "peak_memory_bytes": peak_memory_bytes(device),
+        }
+        print(f"  B={B}: speedup={out[f'B{B}']['speedup_median']:.2f}")
+    return out
+
+
+def render_text(text: str, tokenizer) -> str:
+    if has_chat_template(tokenizer):
+        return tokenizer.apply_chat_template([{"role": "user", "content": text}],
+                                             tokenize=False, add_generation_prompt=True)
+    return text
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="bench-t4")
@@ -270,6 +323,13 @@ def main() -> None:
                 out_path.write_text(json.dumps(result, indent=2))   # checkpoint every config
                 print(f"  {key}: speedup={result['configs'][key]['speedup_median']:.2f} "
                       f"alpha={result['configs'][key]['acceptance_rate_alpha']:.3f}")
+
+    # Batch-size ablation (uses the ragged-acceptance batched decoder).
+    if "batch_ablation" not in result:
+        bs = [1, 2, 4] if args.smoke else [1, 2, 4, 8, 16, 32]
+        result["batch_ablation"] = run_batch_ablation(
+            pair, pair.device, batch_sizes=bs, warmup=warmup, repeats=repeats, max_new=max_new)
+        out_path.write_text(json.dumps(result, indent=2))
 
     print(f"\nwrote {out_path} (publishable={publishable})")
 

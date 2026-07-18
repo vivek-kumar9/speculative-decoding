@@ -152,3 +152,85 @@ def shadow_check(
         "passed": worst < tau,
         "per_prompt": per_prompt,
     }
+
+
+def batched_shadow_check(
+    draft, target, tokenizer, prompts: list[str], gamma: int, mask_id_floor: int,
+    max_new_tokens: int = 128, inject_fault_row: int | None = None,
+) -> dict[str, Any]:
+    """Per-row shadow check for the batched decoder -- proves no cross-row leakage.
+
+    Runs the batched decoder over ``prompts`` recording each row's committed-position
+    target logits (from the batched, left-padded, rolled-back cache), then for EACH
+    row runs a clean single-sequence pass over that row's committed tokens and compares
+    per position at the live-calibrated tau. If the batch dimension leaked state (bad
+    attention masking, a cache gather that mixed rows), a row's batched-recorded logits
+    would differ from its clean single-pass and the check fires.
+
+    ``inject_fault_row``: the localisation control. For that one row, the clean pass is
+    run over a sequence with one committed token corrupted at an interior rejection
+    boundary; the check must show that row breaking at the boundary while every OTHER
+    row stays clean -- proving the per-row resolution and that no state smears across
+    the batch.
+    """
+    from .baseline import DecodeConfig
+    from .seeding import make_generator
+    from .speculative_batched import generate_speculative_batched
+
+    device = next(target.parameters()).device
+    test_dev, test_dt = _device_dtype(target)
+    calib = calibrate_tau(target, tokenizer, mask_id_floor, draft)
+    tau = calib["tau"]
+    assert calib["calibration_device"] == test_dev and calib["calibration_dtype"] == test_dt
+
+    enc = tokenizer(prompts, return_tensors="pt", padding=True, padding_side="left")
+    ids, mask = enc.input_ids.to(device), enc.attention_mask.to(device)
+    prompt_lens = mask.sum(1).tolist()
+    result = generate_speculative_batched(
+        draft, target, ids, mask,
+        DecodeConfig(max_new_tokens=max_new_tokens, temperature=1.0, strict=False,
+                     mask_id_floor=mask_id_floor),
+        gamma=gamma, generator=make_generator(1234),
+        eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.eos_token_id,
+        record_logits=True,
+    )
+
+    per_row = []
+    worst_clean = 0.0
+    fault_localised = None
+    with torch.inference_mode():
+        for b in range(len(prompts)):
+            recorded = result.committed_logits[b]
+            E = recorded.shape[0]
+            if E == 0:
+                per_row.append({"row": b, "emitted": 0, "worst": 0.0, "clean": True})
+                continue
+            Lp = int(prompt_lens[b])
+            committed = ids[b, ids.shape[1] - Lp:].tolist() + result.new_tokens[b, :E].tolist()
+            seq = torch.tensor([committed], device=device)
+
+            if inject_fault_row == b:
+                m = E // 2                          # interior boundary
+                seq[0, Lp + m] = (seq[0, Lp + m] + 1000) % mask_id_floor
+            fresh = target(input_ids=seq).logits[0].float()
+            fresh_slice = fresh[Lp - 1: Lp - 1 + E]
+            per_pos = (recorded.float().softmax(-1) - fresh_slice.softmax(-1)).abs().amax(-1)
+
+            if inject_fault_row == b:
+                m = E // 2
+                # the corrupted token is at emitted index m; the fault surfaces at m+1.
+                fault_localised = {
+                    "row": b, "clean_before_fault": per_pos[:m + 1].max().item() < tau,
+                    "breaks_after_fault": (m + 1 < E and per_pos[m + 1].item() > tau),
+                }
+            else:
+                w = per_pos.max().item()
+                worst_clean = max(worst_clean, w)
+                per_row.append({"row": b, "emitted": E, "worst": w, "clean": w < tau})
+
+    out = {**calib, "test_device": test_dev, "test_dtype": test_dt, "gamma": gamma,
+           "batch_size": len(prompts), "worst_softmax_diff": worst_clean,
+           "passed": worst_clean < tau, "per_row": per_row}
+    if fault_localised is not None:
+        out["localisation_control"] = fault_localised
+    return out

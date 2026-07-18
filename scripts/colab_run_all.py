@@ -185,27 +185,41 @@ def stage_shadow(gammas=(1, 4)) -> dict:
     """
     sys.path.insert(0, str(RESULTS.parent))
     from specdec.models import load_pair
-    from specdec.shadow import shadow_check
+    from specdec.shadow import batched_shadow_check, shadow_check
 
     pair = load_pair("bench-t4")            # Qwen, fp16, cuda
+    if pair.tokenizer.pad_token_id is None:
+        pair.tokenizer.pad_token = pair.tokenizer.eos_token
     prompts = [
         "The history of the Roman Empire began",
         "def fibonacci(n):",
         "Q: What is 17 times 4?\nA:",
     ]
-    out = {"colab_release_tag": os.environ.get("COLAB_RELEASE_TAG"), **_env(), "by_gamma": {}}
+    out = {"colab_release_tag": os.environ.get("COLAB_RELEASE_TAG"), **_env(),
+           "by_gamma": {}, "batched_by_gamma": {}}
     for g in gammas:
         prov = shadow_check(pair.draft, pair.target, pair.tokenizer, prompts,
                             gamma=g, mask_id_floor=pair.mask_id_floor, max_new_tokens=256)
         out["by_gamma"][str(g)] = prov
-        print(f"gamma={g}: floor={prov['clean_chunk_order_floor']:.2e} tau={prov['tau']:.2e} "
-              f"worst={prov['worst_softmax_diff']:.2e} passed={prov['passed']} "
-              f"on {prov['test_device']}/{prov['test_dtype']}")
+        print(f"[single] gamma={g}: tau={prov['tau']:.2e} worst={prov['worst_softmax_diff']:.2e} "
+              f"passed={prov['passed']} on {prov['test_device']}/{prov['test_dtype']}")
         if not prov["passed"]:
-            raise AssertionError(
-                f"Qwen shadow check FAILED at gamma={g}: worst {prov['worst_softmax_diff']:.2e} "
-                f">= tau {prov['tau']:.2e}. The rolled-back cache is contaminated on fp16."
-            )
+            raise AssertionError(f"Qwen single-row shadow FAILED at gamma={g}: "
+                                 f"worst {prov['worst_softmax_diff']:.2e} >= tau {prov['tau']:.2e}")
+
+        # Per-row BATCHED shadow + localisation control: proves the ragged-acceptance
+        # batched decoder does not leak state across the batch on real Qwen fp16.
+        bprov = batched_shadow_check(pair.draft, pair.target, pair.tokenizer, prompts,
+                                     gamma=g, mask_id_floor=pair.mask_id_floor,
+                                     max_new_tokens=128, inject_fault_row=1)
+        out["batched_by_gamma"][str(g)] = bprov
+        loc = bprov.get("localisation_control", {})
+        print(f"[batched] gamma={g}: worst={bprov['worst_softmax_diff']:.2e} "
+              f"passed={bprov['passed']} localise={loc.get('clean_before_fault')}/"
+              f"{loc.get('breaks_after_fault')}")
+        if not (bprov["passed"] and loc.get("clean_before_fault") and loc.get("breaks_after_fault")):
+            raise AssertionError(f"Qwen BATCHED shadow/localisation FAILED at gamma={g}: "
+                                 "cross-row leakage on fp16 -- the batch ablation would be void.")
     (RESULTS / "shadow_check_qwen_colab.json").write_text(json.dumps(out, indent=2))
     return out
 
