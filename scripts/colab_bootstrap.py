@@ -22,7 +22,7 @@ CELL_1 = r'''
 # --- Cell 1/2: install pinned deps, then RESTART. Run this first. ---
 import subprocess, sys, os
 
-REPO_URL = "https://github.com/YOUR_USER/YOUR_REPO.git"   # <-- set me
+REPO_URL = "https://github.com/vivek-kumar9/speculative-decoding"   # <-- set me
 REPO_DIR = "/content/specdec"
 
 if not os.path.isdir(REPO_DIR):
