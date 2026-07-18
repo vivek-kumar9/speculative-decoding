@@ -1,20 +1,20 @@
 {
-  "chat": {
+  "prose": {
     "n": 50,
     "min": 16,
-    "median": 19.5,
+    "median": 22.5,
     "max": 26,
-    "mean": 19.8,
-    "p25": 17,
-    "p75": 22,
+    "mean": 22,
+    "p25": 19,
+    "p75": 25,
     "post_release": 0,
-    "source": "oasst1",
-    "license": "Apache-2.0",
+    "source": "project-gutenberg",
+    "license": "Public Domain (US)",
     "holdout_n": 50,
     "ref_post": {
       "n": 30,
-      "median": 21.0,
-      "source": "wikipedia-refdesk",
+      "median": 20.5,
+      "source": "gutenberg-post-release",
       "post_release": 30
     }
   }

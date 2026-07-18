@@ -243,32 +243,46 @@ def _wiki_api(params: str) -> dict:
 
 
 def build_prose_ref() -> list[Prompt]:
-    """Post-release expository prose: leads of Wikipedia articles created after release."""
-    titles: list[str] = []
-    cont = None
-    for _ in range(6):                         # paginate for enough real-prose articles
-        c = f"&rccontinue={cont}" if cont else ""
-        rc = _wiki_api("action=query&list=recentchanges&rcstart=2024-10-01T00:00:00Z"
-                       f"&rcdir=newer&rctype=new&rcnamespace=0&rclimit=200{c}")
-        titles += [x["title"] for x in rc.get("query", {}).get("recentchanges", [])]
-        cont = rc.get("continue", {}).get("rccontinue")
-        if not cont:
-            break
+    """REGISTER-MATCHED post-release prose: Gutenberg books POSTED after 2024-09-19.
+
+    The prose PROMPTS are obscure Gutenberg literary prose. A modern-expository
+    reference (Wikipedia) would confound register with memorization -- worse, in the
+    WRONG direction: expository prose is intrinsically lower-surprisal than literary,
+    so the register gap RAISES prompt surprisal while memorization LOWERS it, and the
+    two cancel, letting a memorised set read as clean. So the reference must be the
+    SAME register: obscure Gutenberg literary prose, differing from the prompts only
+    in that it was POSTED after the release and so is far less likely to be in the
+    crawl.
+
+    Caveat (documented, and attached to the number): Gutenberg's "posted" date is the
+    DIGITISATION date, not authorship -- the works are old. The unseen guarantee rests
+    on the book being absent from Gutenberg (the canonical source for these texts) at
+    pretraining-crawl time; recently-digitised obscure books are often their first
+    online appearance. Weaker than the "created-after" guarantee the code/math sets
+    have, but the register now matches, which is the failure this fixes.
+    """
+    recent = _curl("https://www.gutenberg.org/browse/recent/last30")
+    ids = [int(m) for m in re.findall(r'href="/ebooks/(\d+)"', recent)]
+    ids = [g for g in dict.fromkeys(ids) if g > 78000][:30]   # 78000+ = posted well post-cutoff
     out: list[Prompt] = []
-    for i in range(0, len(titles), 20):
-        batch = "|".join(t.replace(" ", "_") for t in titles[i:i + 20])
-        ex = _wiki_api(f"action=query&prop=extracts&exintro=1&explaintext=1&titles={batch}")
-        for page in ex.get("query", {}).get("pages", {}).values():
-            text = re.sub(r"\s+", " ", page.get("extract", "")).strip()
-            for sent in re.split(r"(?<=[.!?])\s+", text)[:3]:
-                words = sent.split()
-                if len(words) >= 12:           # ~14 words -> ~18 Qwen tokens, in-band
-                    out.append(Prompt(
-                        text=" ".join(words[:16]), domain="prose",
-                        source="wikipedia-new-article", license="CC BY-SA 4.0",
-                        provenance=f"wikipedia:{page.get('title','?')} (created post-2024-09-19)",
-                        post_release=True))
-        if len(out) > 150:
+    for gid in ids:
+        raw = _curl(f"https://www.gutenberg.org/files/{gid}/{gid}-0.txt") or \
+              _curl(f"https://www.gutenberg.org/cache/epub/{gid}/pg{gid}.txt")
+        if not raw:
+            continue
+        body = re.split(r"\*\*\* START OF (?:THE|THIS) PROJECT GUTENBERG", raw)
+        body = body[-1] if len(body) > 1 else raw
+        body = re.split(r"\*\*\* END OF (?:THE|THIS) PROJECT GUTENBERG", body)[0]
+        for sent in re.split(r"(?<=[.!?])\s+", body):
+            sent = re.sub(r"\s+", " ", sent).strip()
+            words = sent.split()
+            if 8 <= len(words) <= 30 and sent[:1].isupper() and '"' not in sent[:2]:
+                out.append(Prompt(
+                    text=" ".join(words[: min(len(words), 22)]), domain="prose",
+                    source="gutenberg-post-release", license="Public Domain (US)",
+                    provenance=f"gutenberg#{gid} (posted post-2024-09-19; digitisation date)",
+                    post_release=True))
+        if len(out) > 200:
             break
     return out
 

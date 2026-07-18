@@ -1,91 +1,277 @@
-"""Phase 5 benchmark harness — the ONLY source of timing numbers (Colab T4).
+"""Phase 5 benchmark harness -- the ONLY source of timing numbers (Colab T4).
 
-Status: SCAFFOLD. The timing loop and ablations are being built; nothing here has
-produced a committed number yet. Every metric is TODO until a real T4 run writes it
-to results/ with publishable/provenance stamped.
+Runs on CUDA for publishable numbers; on CPU/MPS it still runs but every JSON is
+stamped ``"publishable": false`` with a loud banner (dev-machine timings are not
+valid -- fanless throttling / not the target regime).
 
-Design commitments carried in from earlier phases (do not silently drop):
+Order of operations is deliberate:
+  1. Full provenance block (GPU, driver, torch, cuda, dtype, attn impl, commit SHA,
+     Colab runtime tag, mask floor) -- so the first number is publishable the moment
+     it exists.
+  2. Measure c (draft/target forward-pass cost ratio) -- a property of the loaded
+     pair, needed by the Phase 6 theory plot, measured not assumed.
+  3. Chat-template common-mode ablation FIRST, before the sweep. If the template's
+     alpha effect is not common-mode across domains, that changes how every
+     subsequent cross-domain number is interpreted -- so fail fast on the assumption
+     everything downstream rests on.
+  4. The sweeps (gamma, temperature, domain; batch is a follow-on that needs the
+     ragged-acceptance batched decoder).
 
-* Timing correctness. `specdec.device.sync(device)` before AND after every timed
-  region (CUDA launches are async), `torch.inference_mode()` everywhere, >=5 warmup
-  iterations discarded, >=20 timed repeats reported as median + IQR (never mean).
-  Non-CUDA runs are tagged "publishable": false and print a loud banner.
-
-* Interleave baseline and speculative within a config (Colab clocks drift across a
-  session; interleaving makes the drift common-mode so the speedup ratio stays valid).
-
-* Checkpoint after every config; `--resume` skips configs already on disk (free
-  sessions get preempted without warning).
-
-* Log GPU name, driver, torch version, dtype, attn impl, commit SHA, Colab runtime
-  tag, and the vocab mask floor into every results JSON.
-
-* The vocab mask (mask_id_floor from the loaded pair) is applied on every generation
-  -- Qwen has untrained padding rows AND specials in the len(tokenizer) gap.
-
-Ablations (Phase 5): gamma sweep, temperature sweep, draft-size, domain, batch size
-{1,2,4,8,16,32}. Prompts come from benchmarks/prompts/{domain}.jsonl.
+Timing discipline (specdec/metrics.py enforces it): sync(device) around every timed
+region, >=5 warmup discarded, >=20 timed repeats reported as median + IQR, baseline
+and speculative INTERLEAVED within a config so Colab clock drift is common-mode.
+Checkpoint after every config; --resume skips configs already on disk.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+# Running `python benchmarks/run_bench.py` puts benchmarks/ on the path, not the repo
+# root, so make the package importable regardless of how the script is invoked.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import torch
+
+from specdec.baseline import DecodeConfig, generate_baseline
+from specdec.device import device_report, gpu_clocks, peak_memory_bytes, reset_peak_memory, warn_if_not_publishable
+from specdec.metrics import Timing, measure_cost_ratio, time_region
+from specdec.models import load_pair
+from specdec.seeding import derive_seed, make_generator, set_global_seed
+from specdec.speculative import generate_speculative
+
+REPO = Path(__file__).resolve().parent.parent
+RESULTS = REPO / "results"
+PROMPTS = REPO / "benchmarks" / "prompts"
+
+WARMUP = 5
+REPEATS = 20
+MAX_NEW = 128
+
+# Smoke mode shrinks the loop so the harness LOGIC can be exercised on the Mac dev
+# pair in seconds. Real runs use the full values above; smoke numbers are never
+# publishable (and the dev pair is non-publishable anyway).
+SMOKE = {"warmup": 1, "repeats": 2, "max_new": 16}
+
+
+def commit_sha() -> str:
+    try:
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO,
+                              capture_output=True, text=True).stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def provenance(pair, device) -> dict:
+    """Everything needed to make a timing number publishable from the moment it exists."""
+    import os
+    import platform
+
+    rep = device_report(device).to_dict()
+    rep.update({
+        "commit_sha": commit_sha(),
+        "colab_release_tag": os.environ.get("COLAB_RELEASE_TAG"),
+        "python": platform.python_version(),
+        "attn_implementation": pair.compat.get("attn_implementation_target"),
+        "mask_id_floor": pair.mask_id_floor,
+        "draft_model": pair.config.draft_model,
+        "target_model": pair.config.target_model,
+        "dtype": str(pair.dtype),
+        "gpu_clocks_at_start": gpu_clocks(),
+        "warmup": WARMUP, "repeats": REPEATS, "max_new_tokens": MAX_NEW,
+    })
+    return rep
+
+
+def has_chat_template(tokenizer) -> bool:
+    return getattr(tokenizer, "chat_template", None) is not None
+
+
+def render(text: str, tokenizer, chat_template: bool):
+    # Base models (the gpt2 dev pair) have no chat template; fall back to raw so the
+    # harness LOGIC is testable on the Mac. The real chat-template ablation only means
+    # anything on the instruct Qwen pair, which has one.
+    if chat_template and has_chat_template(tokenizer):
+        s = tokenizer.apply_chat_template([{"role": "user", "content": text}],
+                                          tokenize=False, add_generation_prompt=True)
+    else:
+        s = text
+    return tokenizer(s, return_tensors="pt").input_ids
+
+
+def load_prompts(domain: str, n: int) -> list[str]:
+    path = PROMPTS / f"{domain}.jsonl"
+    rows = [json.loads(l)["text"] for l in path.read_text().splitlines() if l.strip()]
+    return rows[:n]
 
 
 # --------------------------------------------------------------------------
-# FIRST-CLASS LINE ITEM: chat-template common-mode verification
+# chat-template common-mode ablation -- runs FIRST (fail fast)
 # --------------------------------------------------------------------------
-#
-# Qwen2.5 is an instruct model; the benchmark applies its chat template UNIFORMLY
-# across all four domains. "Uniform => common-mode => does not confound the
-# cross-domain alpha comparison" is a CLAIM, and it licenses every cross-domain alpha
-# number, so it is verified here rather than assumed -- the same move as calibrating
-# the shadow-check tau instead of hardcoding it.
-#
-# This has a dedicated function and a dedicated results file so it cannot quietly
-# fall off when the sweep gets busy. It MUST run (and pass, or be reported as a
-# finding) before any cross-domain alpha comparison in the README is trusted.
 
 
-def ablation_chat_template_common_mode(pair, prompts_by_domain, gamma: int = 4,
-                                       n_per_domain: int = 12) -> dict:
-    """Measure alpha WITH and WITHOUT the chat template, per domain.
+def ablation_chat_template_common_mode(pair, device, gamma=4, n_per_domain=12, max_new=MAX_NEW) -> dict:
+    """alpha WITH vs WITHOUT the chat template, per domain. Gates the domain ablation.
 
-    If the template's effect on alpha (alpha_templated - alpha_raw) is roughly
-    constant across domains, the common-mode assumption holds and the cross-domain
-    comparison is licensed -- cite this check. If it VARIES across domains, that
-    template x domain interaction is itself a finding and the cross-domain alpha
-    numbers must be qualified.
-
-    Writes results/chat_template_common_mode.json. Cheap (a small subset), so it is
-    not an excuse to skip -- it is the gate on the domain ablation's validity.
-
-    TODO(phase5): implement once the timing/generation loop below exists. It reuses
-    the same generate_speculative path with two prompt renderings:
-        raw:       the prompt text as-is
-        templated: tokenizer.apply_chat_template([{role:'user', content:text}], ...)
-    and reports per-domain alpha for each, plus the per-domain delta and its spread.
+    If (alpha_templated - alpha_raw) is roughly constant across domains, the uniform
+    template is common-mode and the cross-domain alpha comparison is licensed. If it
+    varies, that template x domain interaction is a finding and cross-domain numbers
+    must be qualified. No timing here -- only alpha, which is deterministic given the
+    seed, so a handful of prompts suffices.
     """
-    raise NotImplementedError("phase5: chat-template common-mode ablation")
+    out = {}
+    for domain in ("prose", "code", "math", "chat"):
+        row = {}
+        for mode in ("raw", "templated"):
+            acc = prop = 0
+            for i, text in enumerate(load_prompts(domain, n_per_domain)):
+                ids = render(text, pair.tokenizer, chat_template=(mode == "templated")).to(device)
+                r = generate_speculative(
+                    pair.draft, pair.target, ids,
+                    pair.decode_config(max_new_tokens=max_new, temperature=1.0),
+                    gamma=gamma, generator=make_generator(derive_seed(1234, domain, i)),
+                    eos_token_id=pair.eos_token_id)
+                acc += r.stats["accepted_draft_tokens"]
+                prop += r.stats["evaluated_draft_tokens"]
+            row[f"alpha_{mode}"] = acc / prop if prop else float("nan")
+        row["template_effect"] = row["alpha_templated"] - row["alpha_raw"]
+        out[domain] = row
+    effects = [v["template_effect"] for v in out.values()]
+    spread = max(effects) - min(effects)
+    out["_common_mode"] = {
+        "template_effect_spread_across_domains": spread,
+        "verdict": ("common-mode (spread small; cross-domain alpha licensed)" if spread < 0.05
+                    else "NOT common-mode (template x domain interaction; qualify cross-domain alpha)"),
+    }
+    return out
 
 
 # --------------------------------------------------------------------------
-# Core timing loop + ablations -- TODO(phase5)
+# one timed config: interleaved baseline vs speculative
 # --------------------------------------------------------------------------
+
+
+def run_config(pair, device, domain, gamma, temperature, n_prompts=12, chat_template=True,
+               warmup=WARMUP, repeats=REPEATS, max_new=MAX_NEW) -> dict:
+    prompts = load_prompts(domain, n_prompts)
+    base_tok_s, spec_tok_s = Timing(), Timing()
+    base_lat, spec_lat = Timing(), Timing()
+    spec_ttft = Timing()
+    alpha_acc = alpha_eval = 0
+    accepted_lengths: dict[str, int] = {}
+    reset_peak_memory(device)
+
+    for i, text in enumerate(prompts):
+        ids = render(text, pair.tokenizer, chat_template).to(device)
+        cfg = pair.decode_config(max_new_tokens=max_new, temperature=temperature)
+        gseed = derive_seed(1234, domain, gamma, i)
+
+        # Warmup (discarded), then interleave baseline/spec so drift is common-mode.
+        for rep in range(warmup + repeats):
+            _, bt = time_region(device, lambda: generate_baseline(
+                pair.target, ids, cfg, generator=make_generator(gseed), eos_token_id=pair.eos_token_id))
+            r_spec, st = time_region(device, lambda: generate_speculative(
+                pair.draft, pair.target, ids, cfg, gamma=gamma,
+                generator=make_generator(gseed), eos_token_id=pair.eos_token_id))
+            if rep >= warmup:
+                n_new = max(r_spec.new_tokens.shape[1], 1)
+                base_tok_s.add(n_new / bt)
+                spec_tok_s.add(n_new / st)
+                base_lat.add(bt)
+                spec_lat.add(st)
+
+        # alpha + accepted-length histogram (deterministic; measured once per prompt).
+        r = generate_speculative(pair.draft, pair.target, ids,
+                                 pair.decode_config(max_new_tokens=max_new, temperature=temperature),
+                                 gamma=gamma, generator=make_generator(gseed), eos_token_id=pair.eos_token_id)
+        alpha_acc += r.stats["accepted_draft_tokens"]
+        alpha_eval += r.stats["evaluated_draft_tokens"]
+        for k, v in r.stats["accepted_length_histogram"].items():
+            accepted_lengths[k] = accepted_lengths.get(k, 0) + v
+
+        # time-to-first-token: cost of emitting a single token.
+        ttft_cfg = pair.decode_config(max_new_tokens=1, temperature=temperature)
+        _, tt = time_region(device, lambda: generate_speculative(
+            pair.draft, pair.target, ids, ttft_cfg, gamma=gamma,
+            generator=make_generator(gseed), eos_token_id=pair.eos_token_id))
+        spec_ttft.add(tt)
+
+    speedup = spec_tok_s.median / base_tok_s.median if base_tok_s.median else float("nan")
+    return {
+        "domain": domain, "gamma": gamma, "temperature": temperature,
+        "chat_template": chat_template, "n_prompts": len(prompts),
+        "baseline_tokens_per_s": base_tok_s.to_dict(),
+        "speculative_tokens_per_s": spec_tok_s.to_dict(),
+        "speedup_median": speedup,
+        "baseline_latency": base_lat.to_dict(),
+        "speculative_latency": spec_lat.to_dict(),
+        "speculative_ttft": spec_ttft.to_dict(),
+        "acceptance_rate_alpha": alpha_acc / alpha_eval if alpha_eval else float("nan"),
+        "accepted_length_histogram": dict(sorted(accepted_lengths.items(), key=lambda kv: int(kv[0]))),
+        "peak_memory_bytes": peak_memory_bytes(device),
+        "gpu_clocks": gpu_clocks(),
+    }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="bench-t4")
     ap.add_argument("--resume", action="store_true")
-    ap.add_argument("--ablation", choices=[
-        "gamma", "temperature", "draft-size", "domain", "batch", "chat-template", "all"],
-        default="all")
-    ap.parse_args()
-    raise SystemExit(
-        "run_bench.py is a Phase 5 scaffold; the timing loop is not implemented yet. "
-        "No timing number exists until a real T4 run writes it to results/."
-    )
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--smoke", action="store_true", help="tiny run to test the harness logic")
+    args = ap.parse_args()
+
+    set_global_seed(1234, deterministic=False)   # benchmarks measure the fast path
+    pair = load_pair(args.config)
+    publishable = warn_if_not_publishable(pair.device)
+    RESULTS.mkdir(exist_ok=True)
+    out_path = Path(args.out) if args.out else RESULTS / f"bench_{args.config}.json"
+
+    if args.resume and out_path.exists():
+        result = json.loads(out_path.read_text())
+    else:
+        result = {"provenance": provenance(pair, pair.device), "publishable": publishable,
+                  "configs": {}}
+
+    warmup = SMOKE["warmup"] if args.smoke else WARMUP
+    repeats = SMOKE["repeats"] if args.smoke else REPEATS
+    max_new = SMOKE["max_new"] if args.smoke else MAX_NEW
+
+    # A calibration prompt for c.
+    calib = render(load_prompts("prose", 1)[0], pair.tokenizer, chat_template=False).to(pair.device)
+    result["c"] = measure_cost_ratio(pair.draft, pair.target, calib, pair.device,
+                                     warmup=warmup, repeats=repeats)
+    print(f"c (draft/target forward cost) = {result['c']['c_measured']:.4f}")
+
+    # Chat-template common-mode FIRST -- fail fast on the assumption downstream rests on.
+    if "chat_template_common_mode" not in result:
+        result["chat_template_common_mode"] = ablation_chat_template_common_mode(pair, pair.device, max_new=max_new)
+        print("chat-template:", result["chat_template_common_mode"]["_common_mode"]["verdict"])
+        out_path.write_text(json.dumps(result, indent=2))
+
+    gammas = [4] if args.smoke else [1, 2, 3, 4, 5, 6, 8]
+    temps = [1.0] if args.smoke else [0.0, 0.7, 1.0]
+    domains = ["prose"] if args.smoke else ["prose", "code", "math", "chat"]
+    n_prompts = 2 if args.smoke else 12
+
+    for domain in domains:
+        for gamma in gammas:
+            for temp in temps:
+                key = f"{domain}_g{gamma}_t{temp}"
+                if args.resume and key in result["configs"]:
+                    continue
+                result["configs"][key] = run_config(pair, pair.device, domain, gamma, temp,
+                                                     n_prompts=n_prompts, warmup=warmup,
+                                                     repeats=repeats, max_new=max_new)
+                out_path.write_text(json.dumps(result, indent=2))   # checkpoint every config
+                print(f"  {key}: speedup={result['configs'][key]['speedup_median']:.2f} "
+                      f"alpha={result['configs'][key]['acceptance_rate_alpha']:.3f}")
+
+    print(f"\nwrote {out_path} (publishable={publishable})")
 
 
 if __name__ == "__main__":

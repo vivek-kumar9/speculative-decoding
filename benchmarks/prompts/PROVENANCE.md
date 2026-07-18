@@ -63,13 +63,23 @@ this — it would confound memorization with domain predictability.
 
 | pre-release domain | post-release reference | register match | caveat |
 | --- | --- | --- | --- |
-| prose | Wikipedia article leads created after 2024-09-19 (CC BY-SA) | **weak** — modern *expository* vs old *literary* | era+register gap; a LARGE surprisal gap is suggestive, a small one inconclusive. The weakest of the four probes. |
+| prose | Project Gutenberg books **posted** after 2024-09-19 (public domain) | **good** — same source, same *literary* register as the prompts | "posted" = digitisation date, not authorship (works are old); unseen guarantee rests on the book being absent from Gutenberg — the canonical source — at crawl time. Weaker than "created-after", but register now matches. |
 | chat | recent Wikipedia Teahouse / Help-desk / Reference-desk human questions (CC BY-SA) | good — informal human Q&A, minimal era gap | closest available same-register post-release human text |
 
-The references are length-matched (median 21 Qwen tokens) so length does not confound
-the surprisal comparison. Honest limitation: a same-*register* post-release reference
-for old literary prose is not available permissively, so the prose probe detects only
-gross memorization — stated, not hidden.
+The references are length-matched (median ~21 Qwen tokens) so length does not confound
+the surprisal comparison.
+
+**Why the prose reference is register-matched, not merely post-release.** An earlier
+version used modern *expository* Wikipedia as the prose reference. That confound runs
+the WRONG way: expository prose is intrinsically lower-surprisal than literary prose,
+so the register gap *raises* the prompts' surprisal while memorization *lowers* it,
+and the two cancel — a memorised literary set could read as clean (a false negative,
+the exact failure this whole anchor design fixes one level up). So the prose reference
+is now obscure Gutenberg literary prose too, differing from the prompts only in
+posting date. The residual weakness (digitisation ≠ authorship) is documented and is
+carried **on the number itself** in every results file (`prose` rows are tagged
+`prose_probe_strength: "register-matched, weak-unseen-guarantee"`), so a clean prose
+delta is never read as strong evidence of no contamination.
 
 ## Length (controlled)
 

@@ -7,9 +7,10 @@
       "prompt_mean_surprisal_nats": 4.493076100349426,
       "holdout_mean_surprisal_nats": 4.397721433639527,
       "within_source_delta_nats": 0.09535466670989923,
-      "matched_unseen_mean_surprisal_nats": 4.144419407844543,
-      "vs_matched_unseen_delta_nats": 0.34865669250488285,
-      "prompt_std_nats": 0.89648427991054
+      "matched_unseen_mean_surprisal_nats": 4.51796395778656,
+      "vs_matched_unseen_delta_nats": -0.024887857437134286,
+      "prompt_std_nats": 0.89648427991054,
+      "probe_strength": "register-matched, WEAK unseen guarantee (Gutenberg posting date, not authorship) -- GROSS-MEMORISATION TRIPWIRE ONLY; a clean delta is NOT evidence of no contamination"
     },
     "code": {
       "domain": "code",
@@ -20,7 +21,8 @@
       "within_source_delta_nats": -0.0952820682525628,
       "matched_unseen_mean_surprisal_nats": NaN,
       "vs_matched_unseen_delta_nats": NaN,
-      "prompt_std_nats": 0.6875835099240806
+      "prompt_std_nats": 0.6875835099240806,
+      "probe_strength": "prompts already post-release (unseen); no memorisation to detect"
     },
     "math": {
       "domain": "math",
@@ -31,7 +33,8 @@
       "within_source_delta_nats": 0.010631542205810085,
       "matched_unseen_mean_surprisal_nats": NaN,
       "vs_matched_unseen_delta_nats": NaN,
-      "prompt_std_nats": 0.6867874921336421
+      "prompt_std_nats": 0.6867874921336421,
+      "probe_strength": "prompts already post-release (unseen); no memorisation to detect"
     },
     "chat": {
       "domain": "chat",
@@ -42,10 +45,11 @@
       "within_source_delta_nats": 0.034820632934570384,
       "matched_unseen_mean_surprisal_nats": 4.917425870895386,
       "vs_matched_unseen_delta_nats": -0.7388541269302369,
-      "prompt_std_nats": 0.9206619347484241
+      "prompt_std_nats": 0.9206619347484241,
+      "probe_strength": "register-matched (informal human Q&A), post-release reference"
     }
   },
-  "note": "Memorisation signal is vs_matched_unseen_delta (same-domain post-release anchor) for prose/chat; << 0 flags whole-source memorisation. within_source_delta is a secondary, weaker signal. math/code have no anchor (already unseen).",
+  "note": "Memorisation signal is vs_matched_unseen_delta (same-domain post-release anchor) for prose/chat; << 0 flags whole-source memorisation. within_source_delta is a secondary, weaker signal. math/code have no anchor (already unseen). Read each domain's probe_strength before trusting its delta.",
   "model": "gpt2 (dev)",
   "publishable": false,
   "kind": "contamination_probe",

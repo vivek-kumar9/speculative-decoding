@@ -136,13 +136,27 @@ def probe_all(model, tokenizer, prompts_dir, domains=("prose", "code", "math", "
             return None
         return [json.loads(l)["text"] for l in path.read_text().splitlines() if l.strip()]
 
+    # Probe strength travels WITH the number, not just in PROVENANCE: a clean prose
+    # delta must never be read as strong evidence of no contamination, because its
+    # reference has only a weak unseen guarantee (Gutenberg posting date != authorship).
+    strength = {
+        "prose": "register-matched, WEAK unseen guarantee (Gutenberg posting date, not "
+                 "authorship) -- GROSS-MEMORISATION TRIPWIRE ONLY; a clean delta is NOT "
+                 "evidence of no contamination",
+        "chat": "register-matched (informal human Q&A), post-release reference",
+        "math": "prompts already post-release (unseen); no memorisation to detect",
+        "code": "prompts already post-release (unseen); no memorisation to detect",
+    }
     results = {}
     for d in domains:
         matched = _load(f"{d}_ref_post.jsonl")     # same-domain post-release, if present
         res = probe_domain(model, tokenizer, _load(f"{d}.jsonl"),
                            _load(f"{d}_holdout.jsonl"), d, matched_unseen_texts=matched)
-        results[d] = res.to_dict()
+        row = res.to_dict()
+        row["probe_strength"] = strength.get(d, "unspecified")
+        results[d] = row
     return {"by_domain": results, "note": (
         "Memorisation signal is vs_matched_unseen_delta (same-domain post-release "
         "anchor) for prose/chat; << 0 flags whole-source memorisation. within_source"
-        "_delta is a secondary, weaker signal. math/code have no anchor (already unseen).")}
+        "_delta is a secondary, weaker signal. math/code have no anchor (already "
+        "unseen). Read each domain's probe_strength before trusting its delta.")}
