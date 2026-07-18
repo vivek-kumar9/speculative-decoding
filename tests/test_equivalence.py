@@ -360,38 +360,94 @@ TIER2_PROMPTS = [
 ]
 
 
+def _single_pass_logits(target, seq: torch.Tensor) -> torch.Tensor:
+    """Logits from one full forward over ``seq``. Row j predicts token j+1."""
+    with torch.inference_mode():
+        return target(input_ids=seq).logits[0].float()
+
+
+def _chunked_pass_logits(target, seq: torch.Tensor, chunk: int) -> torch.Tensor:
+    """Logits over ``seq`` computed incrementally in ``chunk``-sized pieces.
+
+    A CLEAN computation -- no rollback -- that merely chunks the sequence
+    differently from a single pass. The difference between this and the single pass
+    is pure kernel-accumulation-order numerics, which is exactly the drift a correct
+    rolled-back cache also incurs. That makes it the right thing to calibrate the
+    tolerance against, and a rollback bug cannot inflate it (there is no rollback).
+    """
+    from transformers import DynamicCache
+
+    cache = DynamicCache()
+    rows = []
+    with torch.inference_mode():
+        pos = 0
+        while pos < seq.shape[1]:
+            out = target(input_ids=seq[:, pos : pos + chunk], past_key_values=cache, use_cache=True)
+            rows.append(out.logits[0].float())
+            pos += chunk
+    return torch.cat(rows, dim=0)
+
+
+@pytest.fixture(scope="module")
+def shadow_tau(pair):
+    """Pair-calibrated tolerance for the shadow check. NOT a hardcoded constant.
+
+    The tolerance must scale with the pair and dtype. gpt2 in fp32 drifts ~3e-5
+    (softmax) between chunkings; Qwen2.5-3B in fp16 on the T4 will drift far more,
+    because fp16 has ~1e-3 relative epsilon versus fp32's ~1e-7. A fixed 1e-3 that
+    is a 100x margin on gpt2 could be *below* Qwen's clean fp16 floor -- the exact
+    shape of bug that passes on the Mac and fails silently on Colab.
+
+    So calibrate: measure the clean chunk-order floor on a real committed sequence
+    (token-by-token vs single pass -- the maximal chunking difference, hence a
+    conservative floor), and set tau = 20 x that. The real rolled-back drift uses
+    coarser chunks than token-by-token, so it sits comfortably under the floor,
+    while a bug is O(1), thousands of times above. Same self-calibrating structure
+    as the Tier 1 TV noise floor.
+    """
+    draft, target, tok, n_real = pair
+    ids = tok("The history of the Roman Empire began", return_tensors="pt").input_ids
+    # 64 tokens is plenty: chunk-order drift is a per-position numerical property, not
+    # something that needs a long sequence to surface, and token-by-token calibration
+    # costs one forward pass per token, so keeping it short protects the 5-min budget.
+    seq = generate_speculative(
+        draft, target, ids,
+        DecodeConfig(max_new_tokens=64, temperature=1.0, strict=True, mask_id_floor=n_real),
+        gamma=4, generator=make_generator(4242), eos_token_id=None,
+    ).sequences
+
+    single = _single_pass_logits(target, seq).softmax(-1)
+    chunked = _chunked_pass_logits(target, seq, chunk=1).softmax(-1)
+    floor = (single - chunked).abs().max().item()
+    tau = 20.0 * max(floor, 1e-7)     # 1e-7 guards a degenerate bit-identical floor
+    print(f"\n  shadow-check tau calibrated: clean floor={floor:.2e}, tau=20x={tau:.2e}")
+    return tau
+
+
 @pytest.mark.needs_model
 @pytest.mark.parametrize("gamma", [1, 4])
-def test_tier2_shadow_check_cache_is_never_contaminated(pair, gamma: int) -> None:
-    """The rolled-back cache produces the same DISTRIBUTION as a fresh clean pass.
+def test_tier2_shadow_check_cache_is_never_contaminated(pair, gamma, shadow_tau) -> None:
+    """EVERY committed position matches a clean fresh pass, to the calibrated tau.
 
-    Compared in probability space, not raw logits. The measured separation on this
-    pair (128-256 tokens, gpt2 as target):
+    Per-position, not just the aggregate max -- the induction argument is
+    per-position ("after iteration i the cache is clean, so emission i+1 is p'"), so
+    the assertion has to be that *each* committed position is clean, and the
+    negative control has to show the check localises a fault to the right position.
+    (max < tau is exactly "all positions < tau", but the per-position diffs are
+    computed and the worst reported so a single bad position cannot hide.)
 
-        clean drift  : softmax max|diff| ~8e-6, TV per position ~5e-6
-        O(1) cache bug: softmax diff of order 1 (a 1-token-wrong prefix already
-                        shifts the logits by ~3.0, which is a large TV)
-
-    i.e. a ~5-order-of-magnitude gap. The threshold 1e-3 sits ~100x above clean
-    drift and ~1000x below a bug.
-
-    Why probability space, not logits. The user's first estimate was a logit
-    tolerance of 1e-4, expecting ~1e-5 drift. Measured, the logit drift reaches
-    ~4.6e-4 -- because gpt2's logits run to ~330 in magnitude, so 4.6e-4 is only
-    ~1.4e-6 *relative*, still pure fp32. Rather than chase a scale-dependent logit
-    threshold that would need re-tuning per model pair, the check compares the
-    softmax, which is what the equivalence claim is actually about and is
-    scale-invariant. (This is not loosening a threshold to pass; the raw logits
-    were verified clean -- 4.6e-4 on ~330-magnitude logits -- and the metric was
-    changed to the physically correct, scale-free one.)
+    Compared in probability space, which is scale-invariant and is what the
+    equivalence claim is actually about. The raw logits were separately verified
+    clean (~4.6e-4 on gpt2's ~330-magnitude logits, i.e. ~1.4e-6 relative); the
+    metric is softmax because that does not need re-tuning per pair, and the
+    threshold is pair-calibrated (see shadow_tau) rather than a gpt2 constant.
 
     At alpha~0.64-0.73, gamma=4, ~70-83% of iterations contain a rejection, so the
     rollback path is exercised heavily across 256 tokens without being forced.
     """
     draft, target, tok, n_real = pair
 
-    worst_prob = 0.0
-    worst_logit = 0.0
+    worst = 0.0
     for prompt in TIER2_PROMPTS:
         ids = tok(prompt, return_tensors="pt").input_ids
         result = generate_speculative(
@@ -400,66 +456,84 @@ def test_tier2_shadow_check_cache_is_never_contaminated(pair, gamma: int) -> Non
                          mask_id_floor=n_real, record_logits=True),
             gamma=gamma, generator=make_generator(hash(prompt) % 2**31), eos_token_id=None,
         )
-        recorded = result.committed_logits          # (E, V), row k = position L+k
+        recorded = result.committed_logits          # (E, V), row k = emitted position L+k
         assert recorded is not None and recorded.shape[0] == result.new_tokens.shape[1]
 
-        # Fresh pass over [prompt + emitted]. Logit row j predicts the token at
-        # absolute position j+1, so emitted position L+k is predicted by row L+k-1,
-        # and the emitted slice is fresh[L-1 : L-1+E].
-        L = ids.shape[1]
-        E = recorded.shape[0]
-        with torch.inference_mode():
-            fresh = target(input_ids=result.sequences).logits[0]
-        fresh_slice = fresh[L - 1 : L - 1 + E, :]
+        # Fresh single pass. Row j predicts absolute position j+1, so emitted
+        # position L+k is predicted by row L+k-1: the emitted slice is fresh[L-1:L-1+E].
+        L, E = ids.shape[1], recorded.shape[0]
+        fresh_slice = _single_pass_logits(target, result.sequences)[L - 1 : L - 1 + E]
 
-        prob_diff = (recorded.float().softmax(-1) - fresh_slice.float().softmax(-1)).abs().max().item()
-        logit_diff = (recorded.float() - fresh_slice.float()).abs().max().item()
-        worst_prob = max(worst_prob, prob_diff)
-        worst_logit = max(worst_logit, logit_diff)
-
-        assert prob_diff < 1e-3, (
-            f"gamma={gamma} {prompt!r}: cache-vs-fresh softmax divergence "
-            f"{prob_diff:.2e} at some committed position -- the rolled-back cache "
-            "was contaminated. Clean drift is ~1e-5; a bug is O(1)."
+        per_pos = (recorded.float().softmax(-1) - fresh_slice.softmax(-1)).abs().amax(dim=-1)
+        bad = (per_pos >= shadow_tau).nonzero().flatten().tolist()
+        worst = max(worst, per_pos.max().item())
+        assert not bad, (
+            f"gamma={gamma} {prompt!r}: {len(bad)} committed position(s) exceed "
+            f"tau={shadow_tau:.2e} (first at emitted index {bad[:3]}, "
+            f"diff={per_pos[bad[0]].item():.2e}) -- the rolled-back cache was "
+            "contaminated there."
         )
-    print(f"\n  gamma={gamma}: worst softmax diff={worst_prob:.2e} "
-          f"(logit {worst_logit:.2e}) over {len(TIER2_PROMPTS)} x 256 tokens (tol 1e-3)")
+    print(f"\n  gamma={gamma}: worst per-position softmax diff={worst:.2e} "
+          f"(tau={shadow_tau:.2e}) over {len(TIER2_PROMPTS)} x 256 tokens")
 
 
 @pytest.mark.needs_model
-def test_tier2_shadow_check_detects_a_contaminated_sequence(pair) -> None:
-    """NEGATIVE CONTROL for the shadow check itself.
+def test_tier2_shadow_check_localises_a_fault(pair, shadow_tau) -> None:
+    """NEGATIVE CONTROL with LOCALISATION -- what actually closes the induction.
 
-    A shadow check that cannot flag a genuinely wrong prefix proves nothing. This
-    feeds the fresh pass a sequence with one committed token altered -- a stand-in
-    for the O(1) contamination a rollback bug produces -- and asserts the softmax
-    divergence blows past the 1e-3 threshold. If it does not, the real test above is
-    not actually watching the cache.
+    Detection is not enough: a check that fires when *some* position diverges could
+    pass while masking a rollback error at position b behind expected drift at b+1.
+    The induction needs the specific rolled-back positions certified clean. So this
+    injects a fault at a KNOWN rejection boundary and asserts:
+
+      * every committed position BEFORE the boundary stays clean (< tau), which by
+        causal masking is where a downstream contamination cannot reach, and
+      * the position right AFTER the corrupted token breaks (> tau).
+
+    That is exactly the per-position statement the induction rests on: clean up to i,
+    fault localised at i+1.
     """
     draft, target, tok, n_real = pair
     ids = tok(TIER2_PROMPTS[0], return_tensors="pt").input_ids
     result = generate_speculative(
         draft, target, ids,
-        DecodeConfig(max_new_tokens=64, temperature=1.0, strict=True,
-                     mask_id_floor=n_real, record_logits=True),
+        DecodeConfig(max_new_tokens=96, temperature=1.0, strict=True,
+                     mask_id_floor=n_real, record_logits=True, trace=True),
         gamma=4, generator=make_generator(1), eos_token_id=None,
     )
-    recorded = result.committed_logits
-    L = ids.shape[1]
-    E = recorded.shape[0]
+    recorded = result.committed_logits.float()
+    L, E = ids.shape[1], result.committed_logits.shape[0]
 
-    # Corrupt the committed sequence at one interior position, then run the fresh
-    # pass over it -- exactly what a stale cache would have attended to.
+    # A real rejection boundary: the correction token is the last emitted token of an
+    # iteration that had a rejection. Pick one in the interior via the trace.
+    cum, boundaries = 0, []
+    for rec in result.trace:
+        cum += rec.emitted
+        if not rec.full_accept:          # this iteration ended in a rejection
+            boundaries.append(cum - 1)   # 0-based emitted index of the correction token
+    interior = [m for m in boundaries if 5 < m < E - 5]
+    assert interior, "no interior rejection boundary found to inject at"
+    m = interior[len(interior) // 2]     # emitted index; absolute position L+m
+
+    # Corrupt the committed token at the boundary, then a fresh pass sees a wrong
+    # token there -- the O(1) contamination a stale cache produces. Causal masking:
+    # only source positions >= L+m are affected, so recorded row k is hit iff
+    # L+k-1 >= L+m, i.e. k >= m+1. Rows <= m must stay clean; row m+1 must break.
     corrupted = result.sequences.clone()
-    pos = L + E // 2
-    corrupted[0, pos] = (corrupted[0, pos] + 1000) % n_real
-    with torch.inference_mode():
-        bad_fresh = target(input_ids=corrupted).logits[0]
+    corrupted[0, L + m] = (corrupted[0, L + m] + 1000) % n_real
+    bad_fresh = _single_pass_logits(target, corrupted)[L - 1 : L - 1 + E]
 
-    prob_diff = (
-        recorded.float().softmax(-1) - bad_fresh[L - 1 : L - 1 + E].float().softmax(-1)
-    ).abs().max().item()
-    assert prob_diff > 1e-3, (
-        f"shadow check failed to detect a corrupted prefix (softmax diff "
-        f"{prob_diff:.2e} <= 1e-3): it is not actually watching the cache"
+    per_pos = (recorded.softmax(-1) - bad_fresh.softmax(-1)).abs().amax(dim=-1)
+
+    assert per_pos[: m + 1].max().item() < shadow_tau, (
+        f"positions before the injected fault at emitted index {m} are not clean "
+        f"(max {per_pos[: m + 1].max().item():.2e} >= tau {shadow_tau:.2e}): the "
+        "check does not localise, so it cannot certify the induction's clean prefix."
     )
+    assert per_pos[m + 1].item() > shadow_tau, (
+        f"the fault at emitted index {m} did not surface at position {m + 1} "
+        f"(diff {per_pos[m + 1].item():.2e} <= tau {shadow_tau:.2e}): the check is "
+        "not actually watching that position."
+    )
+    print(f"\n  localisation: clean <= idx {m} (max {per_pos[:m+1].max().item():.2e}), "
+          f"fault at idx {m+1} (diff {per_pos[m+1].item():.2e}), tau {shadow_tau:.2e}")

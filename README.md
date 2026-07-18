@@ -151,11 +151,22 @@ Two results compose into a proof by induction:
    exactly the target's distribution p′ (the analytic identity in Tier 0, confirmed
    by a pooled chi-square at N=180k, with a strict negative control).
 2. **The Tier 2 shadow check** establishes that after *every* iteration the KV cache
-   is numerically identical — to fp32 tolerance, in probability space — to one that
-   had only ever seen the committed prefix. It records the target logits produced by
-   the incremental, rolled-back cache at each committed position and compares them to
-   a single fresh forward pass over the final sequence. A rollback bug would diverge
-   by O(1); clean drift is ~1e-5 (measured separation: 6460×).
+   is numerically identical — in probability space, to a pair-calibrated tolerance —
+   to one that had only ever seen the committed prefix. It records the target logits
+   produced by the incremental, rolled-back cache at *each* committed position and
+   compares them, position by position, to a single fresh forward pass over the final
+   sequence. A rollback bug diverges by O(1); clean drift is ~1e-5.
+
+   Two details make this a proof rather than a smell test. **The tolerance is
+   calibrated per pair, not hardcoded:** it is set to 20× the measured clean
+   chunk-order floor (token-by-token vs single-pass, a computation with no rollback
+   and so no way for a bug to inflate it). gpt2/fp32 gives τ≈5e-4; Qwen/fp16 on the
+   T4 will have a larger floor and τ scales with it, so a gate that passes on the Mac
+   cannot silently mask an fp16-sized bug on Colab. **The check is per-position and
+   localising:** the negative control injects a fault at a known rejection boundary
+   and confirms every position *before* it stays clean (6.7e-6) while the position
+   right after breaks by O(1) (9.4e-2) — which is exactly the per-position statement
+   the induction needs, not merely "something, somewhere, diverged."
 
 Given (2), the prefix entering every iteration is indistinguishable from a clean
 one, so **every iteration is iteration 1 from a fresh prefix**, and (1) applies to it.
@@ -197,6 +208,13 @@ swap-thrashes, inflating a 6-minute job to 2 hours. So:
 
 The rule of thumb: if a check's cost is dominated by *how many tokens it generates*,
 it belongs on Colab; if by *how carefully it inspects one run*, it belongs on the Mac.
+
+**Running jobs on the 8GB machine — a hard rule.** Never run two memory-heavy jobs
+at once (a test suite plus a measurement will both swap and each take many times
+longer), and use **at most one background waiter, ever** — never a second waiter for
+a job that already has one. A blocking foreground run with a timeout is preferred to
+a background job plus a poller. Redundant waiters are pure memory waste on a box that
+is already near its limit.
 
 The M1 Air is fanless and thermally throttles under sustained load, so **no latency
 number from it may enter this README**. That is enforced in code, not by
