@@ -6,6 +6,7 @@ the benchmark machine needs a single paste.
     python scripts/colab_run_all.py --stage env       # versions, GPU, runtime tag
     python scripts/colab_run_all.py --stage padding   # vocab-padding mass + KV/token
     python scripts/colab_run_all.py --stage shadow    # Tier 2 shadow check on Qwen fp16
+    python scripts/colab_run_all.py --stage surprisal # per-domain memorization probe
     python scripts/colab_run_all.py --stage hazard    # dispersion study, ~200 prompts
     python scripts/colab_run_all.py --stage all
 
@@ -209,6 +210,37 @@ def stage_shadow(gammas=(1, 4)) -> dict:
     return out
 
 
+def stage_surprisal() -> dict:
+    """Contamination probe on the REAL Qwen target: per-domain memorization.
+
+    The definitive per-domain surprisal numbers -- the ones that say whether the
+    alpha-vs-domain ablation is confounded by memorization -- require the Qwen 3B
+    target, which does not fit on the 8GB dev machine. So they run here. This is a
+    scoring pass (one forward per prompt), NOT a generation sweep, and produces no
+    alpha/speedup -- it is a data-set diagnostic, not a benchmark.
+    """
+    import torch
+
+    sys.path.insert(0, str(RESULTS.parent))
+    from specdec.models import load_pair
+    from specdec.surprisal import probe_all
+
+    pair = load_pair("bench-t4")
+    pair.target = pair.target.float()          # fp32 scoring; comparable to the Mac demo
+    out = {"kind": "contamination_probe", "timing": False, "model": "Qwen2.5-3B-Instruct",
+           "colab_release_tag": os.environ.get("COLAB_RELEASE_TAG"), **_env(),
+           **probe_all(pair.target, pair.tokenizer, RESULTS.parent / "benchmarks" / "prompts")}
+    anchor = out["anchor_unseen_surprisal_nats"]
+    print(f"anchor (surely-unseen math/code) = {anchor:.2f} nats")
+    for d, v in out["by_domain"].items():
+        flag = " <-- FLAG: far below unseen anchor" if v["below_unseen_anchor_nats"] < -0.5 else ""
+        print(f"{d:6s} prompt={v['prompt_mean_surprisal_nats']:.2f} "
+              f"within-source delta={v['within_source_delta_nats']:+.2f} "
+              f"vs-anchor={v['below_unseen_anchor_nats']:+.2f}{flag}")
+    (RESULTS / "surprisal_qwen_colab.json").write_text(json.dumps(out, indent=2))
+    return out
+
+
 def _load_prompts(n: int) -> list[str]:
     """~n prompts pooled across the four domain files in benchmarks/prompts/."""
     base = RESULTS.parent / "benchmarks" / "prompts"
@@ -230,7 +262,7 @@ def _load_prompts(n: int) -> list[str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", choices=["env", "padding", "shadow", "hazard", "all"], default="env")
+    ap.add_argument("--stage", choices=["env", "padding", "shadow", "surprisal", "hazard", "all"], default="env")
     ap.add_argument("--n-prompts", type=int, default=200)
     args = ap.parse_args()
 
@@ -242,6 +274,8 @@ def main() -> None:
         stage_padding()
     if args.stage in ("shadow", "all"):
         stage_shadow()
+    if args.stage in ("surprisal", "all"):
+        stage_surprisal()
     if args.stage in ("hazard", "all"):
         stage_hazard(n_prompts=args.n_prompts)
     print(f"\ndone in {time.time() - t0:.1f}s")

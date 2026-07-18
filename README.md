@@ -173,11 +173,13 @@ one, so **every iteration is iteration 1 from a fresh prefix**, and (1) applies 
 By induction the emission at every position is exactly p′. That is a proof over the
 whole sequence — stronger than a statistical bound on the joint distribution of the
 first few tokens, which at realistic N is two saturated numbers being compared.
+| Benchmark prompt sets (4 domains × 50), provenance + length-matched | ✅ built; contamination-aware sources, medians 19.5–23 tok |
+| Contamination probe (per-domain surprisal) | tool + Mac methodology ✅; Qwen numbers via Colab `--stage surprisal` |
 | Headline theory-vs-measured speedup plot | TODO — Phase 6 |
 | Gamma sweep | TODO — Phase 5 |
 | Batch-size curve | TODO — Phase 5 |
 | Measured α per domain | TODO — Phase 5 |
-| Measured c | TODO — Phase 4 |
+| Measured c | TODO — Phase 4 (harness) |
 
 ---
 

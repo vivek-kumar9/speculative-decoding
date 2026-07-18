@@ -76,12 +76,16 @@ def finalize_set(
     tokenizer,
     target: int = 50,
     seed: int = 1234,
-) -> list[Prompt]:
-    """Tokenize, length-filter, dedupe, and sample ``target`` prompts for one domain.
+    holdout: int = 50,
+) -> tuple[list[Prompt], list[Prompt]]:
+    """Tokenize, length-filter, dedupe, and split into (prompt set, held-out ref).
 
-    Deterministic given the candidate order and seed. Returns the kept prompts with
-    ``n_tokens`` filled in. Raises if fewer than ``target`` survive -- a short set is
-    a sourcing problem to fix, not to paper over.
+    The held-out set is a DISJOINT sample from the same source, used by the
+    surprisal probe as a same-register reference: for post-release sources
+    (math/code) it is genuinely unseen and gives the baseline surprisal directly;
+    for pre-release sources (prose/chat) it detects whether the chosen prompts are
+    anomalously memorised relative to their source population. Deterministic given
+    the candidate order and seed. Raises if fewer than ``target`` survive.
     """
     import random
 
@@ -111,16 +115,17 @@ def finalize_set(
 
     # Length-matched sampling: take from a core band around TARGET_MEDIAN first, so
     # every domain's median lands near the same value instead of at its own natural
-    # length. Fall back to the wider band only if the core is too thin. This pulls
-    # the cross-domain medians together; the residual spread is reported.
+    # length. Fall back to the wider band only if the core is too thin.
     rng = random.Random(seed)
     core = [p for p in kept if abs(p.n_tokens - TARGET_MEDIAN) <= CORE_HALFWIDTH]
     rest = [p for p in kept if abs(p.n_tokens - TARGET_MEDIAN) > CORE_HALFWIDTH]
     rng.shuffle(core)
     rng.shuffle(rest)
-    chosen = (core + rest)[:target]
+    ordered = core + rest
+    chosen = ordered[:target]
+    held = ordered[target:target + holdout]     # disjoint same-source reference
     rng.shuffle(chosen)
-    return chosen
+    return chosen, held
 
 
 def write_set(domain: str, prompts: list[Prompt]) -> Path:

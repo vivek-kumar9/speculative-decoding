@@ -1,0 +1,49 @@
+{
+  "anchor_unseen_surprisal_nats": 4.406552059650421,
+  "by_domain": {
+    "prose": {
+      "domain": "prose",
+      "n_prompt": 50,
+      "n_holdout": 50,
+      "prompt_mean_surprisal_nats": 4.493076100349426,
+      "holdout_mean_surprisal_nats": 4.397721433639527,
+      "within_source_delta_nats": 0.09535466670989923,
+      "prompt_std_nats": 0.89648427991054,
+      "below_unseen_anchor_nats": 0.08652404069900488
+    },
+    "code": {
+      "domain": "code",
+      "n_prompt": 50,
+      "n_holdout": 50,
+      "prompt_mean_surprisal_nats": 4.358925528526306,
+      "holdout_mean_surprisal_nats": 4.454207596778869,
+      "within_source_delta_nats": -0.0952820682525628,
+      "prompt_std_nats": 0.6875835099240806,
+      "below_unseen_anchor_nats": -0.047626531124114635
+    },
+    "math": {
+      "domain": "math",
+      "n_prompt": 50,
+      "n_holdout": 50,
+      "prompt_mean_surprisal_nats": 4.454178590774536,
+      "holdout_mean_surprisal_nats": 4.443547048568726,
+      "within_source_delta_nats": 0.010631542205810085,
+      "prompt_std_nats": 0.6867874921336421,
+      "below_unseen_anchor_nats": 0.047626531124114635
+    },
+    "chat": {
+      "domain": "chat",
+      "n_prompt": 50,
+      "n_holdout": 50,
+      "prompt_mean_surprisal_nats": 4.178571743965149,
+      "holdout_mean_surprisal_nats": 4.1437511110305785,
+      "within_source_delta_nats": 0.034820632934570384,
+      "prompt_std_nats": 0.9206619347484241,
+      "below_unseen_anchor_nats": -0.22798031568527222
+    }
+  },
+  "_note": "DEV/gpt2 pipeline demo \u2014 NOT the Qwen target. Definitive numbers: colab_run_all.py --stage surprisal.",
+  "model": "gpt2 (dev)",
+  "publishable": false,
+  "kind": "contamination_probe"
+}

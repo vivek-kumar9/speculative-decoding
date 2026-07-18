@@ -71,7 +71,7 @@ _MATH_TEMPLATES = [
 ]
 
 
-def build_math(n: int = 120) -> list[Prompt]:
+def build_math(n: int = 240) -> list[Prompt]:
     rng = random.Random(20240919)
     out = []
     for i in range(n):
@@ -93,7 +93,7 @@ def build_math(n: int = 120) -> list[Prompt]:
 # --------------------------------------------------------------------------
 
 
-def build_code(n_repos: int = 12) -> list[Prompt]:
+def build_code(n_repos: int = 25) -> list[Prompt]:
     q = "language:python+license:mit+created:>2024-10-01"
     api = f"https://api.github.com/search/repositories?q={q}&sort=updated&order=desc&per_page={n_repos}"
     data = json.loads(_curl(api, headers=["Accept: application/vnd.github+json"]) or "{}")
@@ -149,7 +149,8 @@ def build_prose(gutenberg_ids: list[int] | None = None) -> list[Prompt]:
     # heavily duplicated in web crawl, so shallower memorisation. These are older
     # public-domain works (pre-release), but their obscurity keeps memorisation low
     # and, crucially, comparable to the other domains rather than an outlier.
-    ids = gutenberg_ids or [4217, 8710, 13529, 20748, 27681, 33283, 41267, 50133]
+    ids = gutenberg_ids or [4217, 8710, 13529, 20748, 27681, 33283, 41267, 50133,
+           7841, 11921, 16389, 22120, 28054, 35688, 43936, 51293]
     out: list[Prompt] = []
     for gid in ids:
         raw = _curl(f"https://www.gutenberg.org/files/{gid}/{gid}-0.txt") or \
@@ -179,7 +180,7 @@ def build_prose(gutenberg_ids: list[int] | None = None) -> list[Prompt]:
 # --------------------------------------------------------------------------
 
 
-def build_chat(limit: int = 4000) -> list[Prompt]:
+def build_chat(limit: int = 8000) -> list[Prompt]:
     import gzip
     import io
 
@@ -226,14 +227,17 @@ def main() -> None:
     for d in domains:
         print(f"building {d} ...", flush=True)
         cands = BUILDERS[d]()
-        kept = finalize_set(d, cands, tok, target=args.target)
+        kept, held = finalize_set(d, cands, tok, target=args.target)
         write_set(d, kept)
+        if held:
+            write_set(f"{d}_holdout", held)
         stats = length_stats(kept)
         post = sum(1 for p in kept if p.post_release)
         summary[d] = {**stats, "post_release": post, "source": kept[0].source,
-                      "license": kept[0].license}
+                      "license": kept[0].license, "holdout_n": len(held)}
         print(f"  {d}: n={stats['n']} tokens[min={stats['min']} med={stats['median']} "
-              f"max={stats['max']}] post_release={post}/{stats['n']}", flush=True)
+              f"max={stats['max']}] post_release={post}/{stats['n']} holdout={len(held)}",
+              flush=True)
 
     (PROMPTS_DIR / "_length_summary.json").write_text(json.dumps(summary, indent=2))
     print("\nwrote", PROMPTS_DIR)
