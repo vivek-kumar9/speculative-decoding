@@ -1,0 +1,50 @@
+{
+  "math": {
+    "n": 50,
+    "min": 16,
+    "median": 23.0,
+    "max": 25,
+    "mean": 21.9,
+    "p25": 20,
+    "p75": 25,
+    "post_release": 50,
+    "source": "templated-arithmetic",
+    "license": "CC0 (self-generated)"
+  },
+  "code": {
+    "n": 50,
+    "min": 16,
+    "median": 21.0,
+    "max": 26,
+    "mean": 20.8,
+    "p25": 18,
+    "p75": 23,
+    "post_release": 50,
+    "source": "github",
+    "license": "MIT"
+  },
+  "prose": {
+    "n": 50,
+    "min": 16,
+    "median": 22.0,
+    "max": 26,
+    "mean": 21.7,
+    "p25": 19,
+    "p75": 24,
+    "post_release": 0,
+    "source": "project-gutenberg",
+    "license": "Public Domain (US)"
+  },
+  "chat": {
+    "n": 50,
+    "min": 16,
+    "median": 19.5,
+    "max": 26,
+    "mean": 19.8,
+    "p25": 17,
+    "p75": 22,
+    "post_release": 0,
+    "source": "oasst1",
+    "license": "Apache-2.0"
+  }
+}
