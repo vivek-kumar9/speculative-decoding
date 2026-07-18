@@ -44,10 +44,16 @@ class SurprisalResult:
     domain: str
     n_prompt: int
     n_holdout: int
-    prompt_mean_surprisal: float      # nats/token
-    holdout_mean_surprisal: float
-    within_source_delta: float        # prompt - holdout; << 0 flags memorised prompts
+    prompt_mean_surprisal: float          # nats/token
+    holdout_mean_surprisal: float         # same-SOURCE held-out (pre-release for prose/chat)
+    within_source_delta: float            # prompt - holdout; blind to whole-source memorisation
     prompt_std: float
+    # Same-DOMAIN, guaranteed-unseen (post-release) reference. This is the metric that
+    # actually catches whole-source memorisation, which within_source_delta cannot:
+    # if the whole pre-release source is memorised, both prompt and held-out are
+    # depressed and their delta is ~0, but the post-release reference is NOT depressed.
+    matched_unseen_mean_surprisal: float = float("nan")
+    vs_matched_unseen_delta: float = float("nan")   # prompt - matched-unseen; << 0 flags memorisation
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +63,8 @@ class SurprisalResult:
             "prompt_mean_surprisal_nats": self.prompt_mean_surprisal,
             "holdout_mean_surprisal_nats": self.holdout_mean_surprisal,
             "within_source_delta_nats": self.within_source_delta,
+            "matched_unseen_mean_surprisal_nats": self.matched_unseen_mean_surprisal,
+            "vs_matched_unseen_delta_nats": self.vs_matched_unseen_delta,
             "prompt_std_nats": self.prompt_std,
         }
 
@@ -91,22 +99,31 @@ def _corpus_surprisal(model, tokenizer, texts: list[str]) -> tuple[float, float,
 
 
 def probe_domain(model, tokenizer, prompt_texts: list[str], holdout_texts: list[str],
-                 domain: str) -> SurprisalResult:
+                 domain: str, matched_unseen_texts: list[str] | None = None) -> SurprisalResult:
     p_mean, p_std, p_n = _corpus_surprisal(model, tokenizer, prompt_texts)
     h_mean, _, h_n = _corpus_surprisal(model, tokenizer, holdout_texts)
-    return SurprisalResult(
+    res = SurprisalResult(
         domain=domain, n_prompt=p_n, n_holdout=h_n,
         prompt_mean_surprisal=p_mean, holdout_mean_surprisal=h_mean,
         within_source_delta=p_mean - h_mean, prompt_std=p_std,
     )
+    if matched_unseen_texts:
+        m_mean, _, _ = _corpus_surprisal(model, tokenizer, matched_unseen_texts)
+        res.matched_unseen_mean_surprisal = m_mean
+        res.vs_matched_unseen_delta = p_mean - m_mean
+    return res
 
 
 def probe_all(model, tokenizer, prompts_dir, domains=("prose", "code", "math", "chat")) -> dict:
-    """Run the probe over every domain's {domain}.jsonl vs {domain}_holdout.jsonl.
+    """Run the probe over each domain, using a SAME-DOMAIN post-release anchor.
 
-    Returns a dict keyed by domain plus a cross-domain reading: the post-release
-    sets (math, code) are surely unseen and anchor the normal surprisal level, so a
-    pre-release domain far below that anchor is flagged.
+    For a domain with a ``{domain}_ref_post.jsonl`` (the pre-release domains prose and
+    chat), the headline metric is ``vs_matched_unseen_delta`` -- prompt-set surprisal
+    minus the surprisal of same-domain, same-register, guaranteed-unseen text. Unlike
+    the within-source held-out (blind to whole-source memorisation) and unlike a
+    cross-domain anchor (which confounds memorisation with domain predictability),
+    this isolates memorisation. Post-release domains (math, code) have no ref file
+    and no memorisation to catch -- their prompts are already unseen.
     """
     import json
     from pathlib import Path
@@ -115,17 +132,17 @@ def probe_all(model, tokenizer, prompts_dir, domains=("prose", "code", "math", "
 
     def _load(name):
         path = prompts_dir / name
+        if not path.exists():
+            return None
         return [json.loads(l)["text"] for l in path.read_text().splitlines() if l.strip()]
 
     results = {}
     for d in domains:
-        res = probe_domain(model, tokenizer, _load(f"{d}.jsonl"), _load(f"{d}_holdout.jsonl"), d)
+        matched = _load(f"{d}_ref_post.jsonl")     # same-domain post-release, if present
+        res = probe_domain(model, tokenizer, _load(f"{d}.jsonl"),
+                           _load(f"{d}_holdout.jsonl"), d, matched_unseen_texts=matched)
         results[d] = res.to_dict()
-
-    # Cross-domain anchor: mean surprisal of the surely-unseen post-release sets.
-    anchor_domains = [d for d in ("math", "code") if d in results]
-    anchor = (sum(results[d]["prompt_mean_surprisal_nats"] for d in anchor_domains)
-              / len(anchor_domains)) if anchor_domains else float("nan")
-    for d in domains:
-        results[d]["below_unseen_anchor_nats"] = results[d]["prompt_mean_surprisal_nats"] - anchor
-    return {"anchor_unseen_surprisal_nats": anchor, "by_domain": results}
+    return {"by_domain": results, "note": (
+        "Memorisation signal is vs_matched_unseen_delta (same-domain post-release "
+        "anchor) for prose/chat; << 0 flags whole-source memorisation. within_source"
+        "_delta is a secondary, weaker signal. math/code have no anchor (already unseen).")}

@@ -18,7 +18,7 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = [
     "needs_model: requires downloaded model weights (excluded by `make test-fast`)",
-    "slow: takes more than a few seconds",
+    "generation_volume: cost dominated by many autoregressive generations; belongs on the GPU/Colab measurement tier, not the Mac correctness gate (split by NEED, not runtime)",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",

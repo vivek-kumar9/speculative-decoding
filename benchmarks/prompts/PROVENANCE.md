@@ -49,6 +49,28 @@ permissively for prose/chat — so the probe turns the residual into a measured 
 rather than an assumption. See `specdec/surprisal.py` and (for the Qwen numbers)
 `scripts/colab_run_all.py --stage surprisal`.
 
+### The probe needs a same-domain post-release anchor (not a within-source held-out)
+
+Each set ships a disjoint same-source held-out (`{domain}_holdout.jsonl`). But the
+within-source held-out is **blind to whole-source memorization**: for a pre-release
+source, if Qwen memorised the source it memorised the held-out too, so both are
+depressed and their delta reads ~0 — a false "clean". So the two pre-release domains
+also get a **same-domain, guaranteed-unseen (post-2024-09-19) reference**
+(`{domain}_ref_post.jsonl`), and `vs_matched_unseen_delta` (prompt surprisal minus
+that reference) is the headline memorization metric; `<< 0` flags whole-source
+memorization. A cross-domain anchor (e.g. math/code) is deliberately **not** used for
+this — it would confound memorization with domain predictability.
+
+| pre-release domain | post-release reference | register match | caveat |
+| --- | --- | --- | --- |
+| prose | Wikipedia article leads created after 2024-09-19 (CC BY-SA) | **weak** — modern *expository* vs old *literary* | era+register gap; a LARGE surprisal gap is suggestive, a small one inconclusive. The weakest of the four probes. |
+| chat | recent Wikipedia Teahouse / Help-desk / Reference-desk human questions (CC BY-SA) | good — informal human Q&A, minimal era gap | closest available same-register post-release human text |
+
+The references are length-matched (median 21 Qwen tokens) so length does not confound
+the surprisal comparison. Honest limitation: a same-*register* post-release reference
+for old literary prose is not available permissively, so the prose probe detects only
+gross memorization — stated, not hidden.
+
 ## Length (controlled)
 
 If prompt length varied with domain, α-vs-domain would confound difficulty with

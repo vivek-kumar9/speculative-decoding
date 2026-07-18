@@ -22,8 +22,14 @@ uniquely adds is what a stub cannot fake:
      tokens, clusters of hard ones -- rather than a scripted schedule.
 
 So this trades count for length: 12 prompts (3 per domain) x 256 tokens catches
-more drift than 50 x 32 at similar cost. Lives in ``make test-slow``; the fast
-suite's coverage comes from the stub tests.
+more drift than 50 x 32 at similar cost.
+
+Tier: this is ``generation_volume`` -- its cost is many autoregressive generations,
+so it runs on the GPU/Colab measurement tier (``make test-colab``), NOT the Mac
+correctness gate. That is a split by NEED, not runtime: it is still a correctness
+test (exact token identity), but volume generation is a GPU concern. The Mac gate's
+rollback coverage comes from the deterministic ScriptedDraft tests, which need no
+volume generation; this gate adds long-sequence drift and realistic alpha on the GPU.
 """
 
 from __future__ import annotations
@@ -102,7 +108,7 @@ def baselines(pair):
 
 
 @pytest.mark.needs_model
-@pytest.mark.slow
+@pytest.mark.generation_volume
 @pytest.mark.parametrize("gamma", [1, 4])
 def test_speculative_greedy_is_identical_to_baseline_greedy(
     pair, baselines, gamma: int

@@ -212,7 +212,95 @@ def build_chat(limit: int = 8000) -> list[Prompt]:
     return out
 
 
+# --------------------------------------------------------------------------
+# post-release, same-domain references for the contamination probe
+# --------------------------------------------------------------------------
+#
+# The within-source held-out set (built above) is BLIND to whole-source
+# memorization: for a pre-release source, if Qwen memorised the source it memorised
+# the held-out items too, so both are depressed and the delta reads ~0 -- a false
+# "clean". The fix is a SAME-DOMAIN, GUARANTEED-UNSEEN reference: text created after
+# the 2024-09-19 release. If a pre-release prompt set sits well below its matched
+# post-release reference at similar length, that is whole-source memorization the
+# delta cannot see. Only the two PRE-RELEASE domains (prose, chat) need this;
+# math/code prompts are already post-release.
+#
+# Both references come from Wikipedia (the reliable post-release permissive source).
+# Register caveats, documented in PROVENANCE:
+#   prose : modern EXPOSITORY prose (new article leads) vs the OLD LITERARY prompts
+#           -- a real era/register gap, so the prose probe is the weakest; a LARGE
+#           gap is suggestive, a small one inconclusive.
+#   chat  : recent human questions (Teahouse) vs OASST human questions -- close
+#           register (informal Q&A), minimal era gap; the cleaner of the two.
+
+
+def _wiki_api(params: str) -> dict:
+    url = f"https://en.wikipedia.org/w/api.php?{params}&format=json"
+    try:
+        return json.loads(_curl(url, headers=["User-Agent: specdec-benchmark/1.0"]) or "{}")
+    except Exception:
+        return {}
+
+
+def build_prose_ref() -> list[Prompt]:
+    """Post-release expository prose: leads of Wikipedia articles created after release."""
+    titles: list[str] = []
+    cont = None
+    for _ in range(6):                         # paginate for enough real-prose articles
+        c = f"&rccontinue={cont}" if cont else ""
+        rc = _wiki_api("action=query&list=recentchanges&rcstart=2024-10-01T00:00:00Z"
+                       f"&rcdir=newer&rctype=new&rcnamespace=0&rclimit=200{c}")
+        titles += [x["title"] for x in rc.get("query", {}).get("recentchanges", [])]
+        cont = rc.get("continue", {}).get("rccontinue")
+        if not cont:
+            break
+    out: list[Prompt] = []
+    for i in range(0, len(titles), 20):
+        batch = "|".join(t.replace(" ", "_") for t in titles[i:i + 20])
+        ex = _wiki_api(f"action=query&prop=extracts&exintro=1&explaintext=1&titles={batch}")
+        for page in ex.get("query", {}).get("pages", {}).values():
+            text = re.sub(r"\s+", " ", page.get("extract", "")).strip()
+            for sent in re.split(r"(?<=[.!?])\s+", text)[:3]:
+                words = sent.split()
+                if len(words) >= 12:           # ~14 words -> ~18 Qwen tokens, in-band
+                    out.append(Prompt(
+                        text=" ".join(words[:16]), domain="prose",
+                        source="wikipedia-new-article", license="CC BY-SA 4.0",
+                        provenance=f"wikipedia:{page.get('title','?')} (created post-2024-09-19)",
+                        post_release=True))
+        if len(out) > 150:
+            break
+    return out
+
+
+def build_chat_ref() -> list[Prompt]:
+    """Post-release human questions: first lines of recent Wikipedia Teahouse/Help-desk threads."""
+    out: list[Prompt] = []
+    for page in ("Wikipedia:Teahouse", "Wikipedia:Help_desk",
+                 "Wikipedia:Reference_desk/Miscellaneous",
+                 "Wikipedia:Reference_desk/Language"):
+        data = _wiki_api(f"action=parse&page={page}&prop=wikitext")
+        wt = data.get("parse", {}).get("wikitext", {}).get("*", "")
+        # Each == Heading == starts a thread; the following prose lines are the human
+        # question. Take the first substantial sentence of each thread.
+        for block in re.split(r"\n==[^=].*?==\n", wt)[1:]:
+            block = re.sub(r"\{\{[^}]*\}\}", "", block)
+            block = re.sub(r"\[\[([^\]|]*\|)?([^\]]*)\]\]", r"\2", block)
+            block = re.sub(r"'''?|<[^>]+>|~~~~|\[https?://\S+ ?", "", block)
+            for sent in re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", block).strip()):
+                words = sent.split()
+                if 8 <= len(words) <= 26 and any(c.isalpha() for c in sent):
+                    out.append(Prompt(
+                        text=sent.strip(), domain="chat", source="wikipedia-refdesk",
+                        license="CC BY-SA 4.0",
+                        provenance=f"{page} thread (current, post-2024-09-19)",
+                        post_release=True))
+                    break
+    return out
+
+
 BUILDERS = {"math": build_math, "code": build_code, "prose": build_prose, "chat": build_chat}
+REF_BUILDERS = {"prose": build_prose_ref, "chat": build_chat_ref}
 
 
 def main() -> None:
@@ -238,6 +326,23 @@ def main() -> None:
         print(f"  {d}: n={stats['n']} tokens[min={stats['min']} med={stats['median']} "
               f"max={stats['max']}] post_release={post}/{stats['n']} holdout={len(held)}",
               flush=True)
+
+    # Same-domain post-release references for the pre-release domains (prose, chat).
+    # These give the probe a guaranteed-unseen, register-matched anchor that the
+    # within-source held-out cannot -- see REF_BUILDERS above.
+    if args.domain in ("all",) + tuple(REF_BUILDERS):
+        for d, builder in REF_BUILDERS.items():
+            if args.domain not in ("all", d):
+                continue
+            print(f"building {d} post-release reference ...", flush=True)
+            kept, _ = finalize_set(f"{d}_ref", builder(), tok, target=min(args.target, 30), holdout=0)
+            write_set(f"{d}_ref_post", kept)
+            st = length_stats(kept)
+            summary.setdefault(d, {})["ref_post"] = {
+                "n": st["n"], "median": st["median"], "source": kept[0].source,
+                "post_release": sum(1 for p in kept if p.post_release)}
+            print(f"  {d}_ref_post: n={st['n']} med={st['median']} src={kept[0].source}",
+                  flush=True)
 
     (PROMPTS_DIR / "_length_summary.json").write_text(json.dumps(summary, indent=2))
     print("\nwrote", PROMPTS_DIR)

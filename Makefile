@@ -37,16 +37,25 @@ install:
 install-mac:
 	$(PYTHON) -m pip install -r requirements-base.txt -r requirements-mac.txt
 
-# The full suite. Both dev configs, CPU only.
+# The correctness gate. Split by AXIS, not runtime: everything exact and
+# deterministic that does NOT need volume generation. This is the ~5-minute Mac
+# gate. The shadow check stays here -- it is exact -- even though it generates a few
+# sequences; "generation_volume" means MANY generations (a sweep-scale count), which
+# is a Colab measurement concern, not a correctness one. A test is never moved out
+# for being slow, only for needing volume generation, so a correctness test can
+# never quietly fall out of the gate.
 test:
-	$(PYTEST) tests/ -v
+	$(PYTEST) tests/ -v -m "not generation_volume"
 
 # Everything that needs no model weights. Runs in seconds; use while iterating.
 test-fast:
 	$(PYTEST) tests/ -v -m "not needs_model"
 
-test-slow:
-	$(PYTEST) tests/ -v -m "slow"
+# Volume-generation tests (the 50-prompt greedy gate, and Phase 5 sweep validation).
+# Their cost is many autoregressive generations, so they belong on the GPU/Colab
+# tier, not the Mac gate. Run explicitly or on Colab.
+test-colab:
+	$(PYTEST) tests/ -v -m "generation_volume"
 
 bench:
 	$(PYTHON) benchmarks/run_bench.py --config bench-t4
