@@ -184,6 +184,26 @@ def residual_probs(p_prime: torch.Tensor, q_prime: torch.Tensor) -> torch.Tensor
     return torch.where(total > _EPS, residual / total.clamp_min(_EPS), p_prime)
 
 
+def _assert_generator_device(probs: torch.Tensor, generator: torch.Generator | None) -> None:
+    """The generator and the tensor it samples MUST be on the same device.
+
+    This guard exists because the failure it catches is invisible on the CPU dev
+    machine -- there generator and tensors trivially agree -- but crashes deep inside
+    ``torch.multinomial`` on CUDA with an opaque traceback. Asserting at the sampling
+    boundary turns a Mac blind spot into a loud, readable error. Do NOT "fix" a
+    mismatch by moving ``probs`` to the generator's device: that would silently sample
+    off-device and perturb both timing and reproducibility. The generator must be
+    created on the model's device (see specdec.seeding.make_generator).
+    """
+    if generator is not None and generator.device != probs.device:
+        raise RuntimeError(
+            f"generator device {generator.device} != probs device {probs.device}. "
+            "Create the RNG on the model's device: make_generator(seed, "
+            "device=model.device). This is the CUDA generator-mismatch that the CPU "
+            "dev pair cannot surface."
+        )
+
+
 def sample_from_probs(
     probs: torch.Tensor, generator: torch.Generator | None = None
 ) -> torch.Tensor:
@@ -191,6 +211,7 @@ def sample_from_probs(
 
     Returns shape ``(...,)`` -- the trailing vocab dim is consumed.
     """
+    _assert_generator_device(probs, generator)
     flat = probs.reshape(-1, probs.shape[-1])
     drawn = torch.multinomial(flat, num_samples=1, generator=generator)
     return drawn.reshape(probs.shape[:-1])
@@ -209,6 +230,7 @@ def sample_many(
     """
     if probs.dim() != 1:
         raise ValueError(f"sample_many expects a 1-D probability vector, got {tuple(probs.shape)}")
+    _assert_generator_device(probs, generator)
     return torch.multinomial(probs, num_samples=n, replacement=True, generator=generator)
 
 

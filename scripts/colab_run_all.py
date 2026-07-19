@@ -136,6 +136,7 @@ def stage_hazard(n_prompts: int = 200, gammas=(4, 6)) -> dict:
     pair.draft = pair.draft.float()
     pair.target = pair.target.float()
     floor = pair.mask_id_floor
+    hdev = next(pair.target.parameters()).device
 
     out = {"kind": "distribution_study", "timing": False, "n_prompt_clusters": len(prompts),
            "colab_release_tag": os.environ.get("COLAB_RELEASE_TAG"), **_env(), "by_gamma": {}}
@@ -149,7 +150,7 @@ def stage_hazard(n_prompts: int = 200, gammas=(4, 6)) -> dict:
                 pair.draft, pair.target, ids,
                 DecodeConfig(temperature=1.0, mask_id_floor=floor, trace=True,
                              max_iterations=64),
-                gamma=g, generator=make_generator(derive_seed(1234, pi)),
+                gamma=g, generator=make_generator(derive_seed(1234, pi), device=hdev),
                 eos_token_id=pair.eos_token_id,
             )
             recs.extend(r.trace)

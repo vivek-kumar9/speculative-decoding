@@ -29,6 +29,7 @@ from specdec.sampling import (
     apply_sampling_transform,
     residual_probs,
     sample_from_probs,
+    sample_many,
 )
 
 VOCAB = 64
@@ -418,3 +419,63 @@ def test_mask_floor_beyond_vocab_is_a_noop() -> None:
 def test_invalid_mask_floor_rejected() -> None:
     with pytest.raises(ValueError, match="mask_id_floor"):
         apply_sampling_transform(torch.randn(REAL_VOCAB), mask_id_floor=0)
+
+
+# --------------------------------------------------------------------------
+# Generator/tensor device guard -- the regression lock for the T4 crash
+# --------------------------------------------------------------------------
+#
+# The batched Qwen shadow check crashed on Colab with "Expected a 'cuda' device type
+# for generator but found 'cpu'": the seeded generator was made on CPU (the old
+# make_generator default), but on the T4 the probs are on CUDA and torch.multinomial
+# requires them to match. It reached Colab because the CPU dev pair makes generator
+# and tensor devices coincide trivially -- a Mac blind spot. The guard asserts the
+# match at the sampling boundary so a future mismatch fails loudly and readably here
+# instead of deep in multinomial on a device this machine cannot even run.
+
+
+def test_generator_device_mismatch_is_caught() -> None:
+    """A generator on a different device than probs must raise a clear error.
+
+    Reproduces the T4 bug class locally. MPS gives the M1 a genuine non-CPU device;
+    if this torch build lacks MPS generators, the assertion is checked device-
+    agnostically so the lock still holds on any machine.
+    """
+    probs = torch.ones(8) / 8               # CPU tensor
+    if torch.backends.mps.is_available():
+        try:
+            gen = torch.Generator(device="mps")
+        except Exception:
+            gen = None
+        if gen is not None:
+            with pytest.raises(RuntimeError, match="generator device"):
+                sample_from_probs(probs, generator=gen)
+            with pytest.raises(RuntimeError, match="generator device"):
+                sample_many(probs, 4, generator=gen)
+            return
+
+    # Device-agnostic fallback: exercise the guard directly with a stand-in generator.
+    from specdec.sampling import _assert_generator_device
+
+    class _FakeGen:
+        device = torch.device("cuda")       # pretend a CUDA generator
+
+    with pytest.raises(RuntimeError, match="generator device"):
+        _assert_generator_device(probs, _FakeGen())
+
+
+def test_matching_generator_device_is_fine() -> None:
+    """No false positive: a CPU generator with CPU probs must sample normally."""
+    from specdec.seeding import make_generator
+
+    probs = torch.ones(8) / 8
+    gen = make_generator(7, device="cpu")
+    assert 0 <= int(sample_from_probs(probs, generator=gen)) < 8
+    assert sample_many(probs, 5, generator=gen).shape == (5,)
+
+
+def test_make_generator_lives_on_requested_device() -> None:
+    """make_generator must put the RNG on the device it is told -- the source fix."""
+    from specdec.seeding import make_generator
+
+    assert make_generator(1, device="cpu").device == torch.device("cpu")

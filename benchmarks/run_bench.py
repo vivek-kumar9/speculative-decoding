@@ -133,7 +133,7 @@ def ablation_chat_template_common_mode(pair, device, gamma=4, n_per_domain=12, m
                 r = generate_speculative(
                     pair.draft, pair.target, ids,
                     pair.decode_config(max_new_tokens=max_new, temperature=1.0),
-                    gamma=gamma, generator=make_generator(derive_seed(1234, domain, i)),
+                    gamma=gamma, generator=make_generator(derive_seed(1234, domain, i), device=device),
                     eos_token_id=pair.eos_token_id)
                 acc += r.stats["accepted_draft_tokens"]
                 prop += r.stats["evaluated_draft_tokens"]
@@ -173,10 +173,10 @@ def run_config(pair, device, domain, gamma, temperature, n_prompts=12, chat_temp
         # Warmup (discarded), then interleave baseline/spec so drift is common-mode.
         for rep in range(warmup + repeats):
             _, bt = time_region(device, lambda: generate_baseline(
-                pair.target, ids, cfg, generator=make_generator(gseed), eos_token_id=pair.eos_token_id))
+                pair.target, ids, cfg, generator=make_generator(gseed, device=device), eos_token_id=pair.eos_token_id))
             r_spec, st = time_region(device, lambda: generate_speculative(
                 pair.draft, pair.target, ids, cfg, gamma=gamma,
-                generator=make_generator(gseed), eos_token_id=pair.eos_token_id))
+                generator=make_generator(gseed, device=device), eos_token_id=pair.eos_token_id))
             if rep >= warmup:
                 n_new = max(r_spec.new_tokens.shape[1], 1)
                 base_tok_s.add(n_new / bt)
@@ -187,7 +187,7 @@ def run_config(pair, device, domain, gamma, temperature, n_prompts=12, chat_temp
         # alpha + accepted-length histogram (deterministic; measured once per prompt).
         r = generate_speculative(pair.draft, pair.target, ids,
                                  pair.decode_config(max_new_tokens=max_new, temperature=temperature),
-                                 gamma=gamma, generator=make_generator(gseed), eos_token_id=pair.eos_token_id)
+                                 gamma=gamma, generator=make_generator(gseed, device=device), eos_token_id=pair.eos_token_id)
         alpha_acc += r.stats["accepted_draft_tokens"]
         alpha_eval += r.stats["evaluated_draft_tokens"]
         for k, v in r.stats["accepted_length_histogram"].items():
@@ -197,7 +197,7 @@ def run_config(pair, device, domain, gamma, temperature, n_prompts=12, chat_temp
         ttft_cfg = pair.decode_config(max_new_tokens=1, temperature=temperature)
         _, tt = time_region(device, lambda: generate_speculative(
             pair.draft, pair.target, ids, ttft_cfg, gamma=gamma,
-            generator=make_generator(gseed), eos_token_id=pair.eos_token_id))
+            generator=make_generator(gseed, device=device), eos_token_id=pair.eos_token_id))
         spec_ttft.add(tt)
 
     speedup = spec_tok_s.median / base_tok_s.median if base_tok_s.median else float("nan")
@@ -243,11 +243,11 @@ def run_batch_ablation(pair, device, domain="prose", gamma=4,
         reset_peak_memory(device)
         for rep in range(warmup + repeats):
             rb, bt = time_region(device, lambda: generate_baseline_batched(
-                pair.target, ids, mask, cfg, generator=make_generator(1234),
+                pair.target, ids, mask, cfg, generator=make_generator(1234, device=device),
                 eos_token_id=eos, pad_token_id=pad))
             rs, st = time_region(device, lambda: generate_speculative_batched(
                 pair.draft, pair.target, ids, mask, cfg, gamma=gamma,
-                generator=make_generator(1234), eos_token_id=eos, pad_token_id=pad))
+                generator=make_generator(1234, device=device), eos_token_id=eos, pad_token_id=pad))
             if rep >= warmup:
                 # total emitted tokens across the batch / wall time
                 base_tps.add((rb.new_tokens != pad).sum().item() / bt)
@@ -258,7 +258,7 @@ def run_batch_ablation(pair, device, domain="prose", gamma=4,
         # B and length -- the SAME direction as the compute-bound decay -- so the decay
         # curve is only interpretable with this fraction visible and separable.
         rp = generate_speculative_batched(pair.draft, pair.target, ids, mask, cfg, gamma=gamma,
-                                          generator=make_generator(1234), eos_token_id=eos,
+                                          generator=make_generator(1234, device=device), eos_token_id=eos,
                                           pad_token_id=pad, profile=True)
         out[f"B{B}"] = {
             "batch_size": B,

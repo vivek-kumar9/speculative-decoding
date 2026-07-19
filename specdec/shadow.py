@@ -78,7 +78,7 @@ def calibrate_tau(target, tokenizer, mask_id_floor: int, draft, calib_tokens: in
         draft, target, ids,
         DecodeConfig(max_new_tokens=calib_tokens, temperature=1.0, strict=True,
                      mask_id_floor=mask_id_floor),
-        gamma=4, generator=make_generator(4242), eos_token_id=None,
+        gamma=4, generator=make_generator(4242, device=device), eos_token_id=None,
     ).sequences
 
     single = _single_pass_logits(target, seq).softmax(-1)
@@ -131,7 +131,7 @@ def shadow_check(
             draft, target, ids,
             DecodeConfig(max_new_tokens=max_new_tokens, temperature=1.0, strict=True,
                          mask_id_floor=mask_id_floor, record_logits=True),
-            gamma=gamma, generator=make_generator(seed_base + i), eos_token_id=None,
+            gamma=gamma, generator=make_generator(seed_base + i, device=device), eos_token_id=None,
         )
         recorded = result.committed_logits
         L, E = ids.shape[1], recorded.shape[0]
@@ -190,7 +190,7 @@ def batched_shadow_check(
         draft, target, ids, mask,
         DecodeConfig(max_new_tokens=max_new_tokens, temperature=1.0, strict=False,
                      mask_id_floor=mask_id_floor),
-        gamma=gamma, generator=make_generator(1234),
+        gamma=gamma, generator=make_generator(1234, device=device),
         eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.eos_token_id,
         record_logits=True,
     )

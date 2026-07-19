@@ -47,14 +47,21 @@ def set_global_seed(seed: int = DEFAULT_SEED, deterministic: bool = True) -> Non
 
 
 def make_generator(seed: int, device: torch.device | str = "cpu") -> torch.Generator:
-    """Create an explicit RNG stream.
+    """Create an explicit RNG stream ON ``device``.
 
-    Sampling generators live on CPU even when the model is on GPU. ``multinomial``
-    with an explicit generator requires the generator's device to match the
-    tensor's, and CPU-side sampling keeps the RNG stream identical across
-    backends -- so a seed reproduces the same token sequence on CUDA, MPS and CPU
-    alike. The cost is one small device-to-host copy of the probability vector per
-    sampling step, which is negligible against a transformer forward pass.
+    The generator MUST live on the same device as the tensors it will seed:
+    ``torch.multinomial`` / ``torch.rand`` with an explicit generator require it, and
+    sampling happens on the model's device (the probability vectors are there). So the
+    caller passes the model's device -- ``make_generator(seed, device=model.device)``.
+
+    This is device-correct, not device-agnostic: a CUDA generator and a CPU generator
+    produce different streams for the same seed, so "same seed, same output" holds
+    *per device*, which is what reproducibility needs (a Colab run reproduces on Colab,
+    a Mac run on the Mac). The earlier CPU-only default was a latent bug: it agreed
+    with tensors trivially on the CPU dev pair but raised a device mismatch the moment
+    the model was on CUDA. The default stays ``"cpu"`` only because the CPU test suite
+    relies on it; every on-device caller passes its device explicitly, and
+    :func:`specdec.sampling.sample_from_probs` asserts the match.
     """
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
