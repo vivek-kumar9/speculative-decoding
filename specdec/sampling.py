@@ -185,7 +185,7 @@ def residual_probs(p_prime: torch.Tensor, q_prime: torch.Tensor) -> torch.Tensor
 
 
 def _assert_generator_device(probs: torch.Tensor, generator: torch.Generator | None) -> None:
-    """The generator and the tensor it samples MUST be on the same device.
+    """The generator and the tensor it samples must be on the same physical device.
 
     This guard exists because the failure it catches is invisible on the CPU dev
     machine -- there generator and tensors trivially agree -- but crashes deep inside
@@ -194,13 +194,29 @@ def _assert_generator_device(probs: torch.Tensor, generator: torch.Generator | N
     mismatch by moving ``probs`` to the generator's device: that would silently sample
     off-device and perturb both timing and reproducibility. The generator must be
     created on the model's device (see specdec.seeding.make_generator).
+
+    The comparison is by device **type**, with the **index** required only when both
+    sides carry one. ``cuda`` and ``cuda:0`` are the same physical device on a
+    single-GPU box (``cuda`` resolves to ``cuda:0``), so rejecting that pair was
+    over-strict. But a genuine multi-GPU ``cuda:0`` vs ``cuda:1`` split, and any
+    CPU-vs-CUDA mismatch, still fail. The point is to catch cross-device sampling,
+    not to reject an unindexed-vs-indexed CUDA pair.
     """
-    if generator is not None and generator.device != probs.device:
+    if generator is None:
+        return
+    gd, pd = generator.device, probs.device
+    if gd.type != pd.type:
         raise RuntimeError(
-            f"generator device {generator.device} != probs device {probs.device}. "
+            f"generator device {gd} != probs device {pd} (different device TYPE). "
             "Create the RNG on the model's device: make_generator(seed, "
-            "device=model.device). This is the CUDA generator-mismatch that the CPU "
-            "dev pair cannot surface."
+            "device=model.device). This is the CUDA generator-mismatch the CPU dev "
+            "pair cannot surface."
+        )
+    if gd.index is not None and pd.index is not None and gd.index != pd.index:
+        raise RuntimeError(
+            f"generator device {gd} != probs device {pd} (different device INDEX -- a "
+            "multi-GPU mismatch). Create the RNG on the exact tensor device: "
+            "make_generator(seed, device=next(model.parameters()).device)."
         )
 
 

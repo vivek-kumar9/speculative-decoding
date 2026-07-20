@@ -479,3 +479,48 @@ def test_make_generator_lives_on_requested_device() -> None:
     from specdec.seeding import make_generator
 
     assert make_generator(1, device="cpu").device == torch.device("cpu")
+
+
+# --------------------------------------------------------------------------
+# The guard must catch cross-device, but NOT reject cuda vs cuda:0 (the Cell B trip)
+# --------------------------------------------------------------------------
+#
+# The first guard was too loose (missed CPU-vs-CUDA); the second too tight (rejected
+# an unindexed `cuda` generator against a `cuda:0` probs tensor -- the same physical
+# device on a single-GPU box). These pin the correct middle: type must match, index
+# must match only when both sides carry one. Device-object logic, so they run on any
+# machine without CUDA.
+
+
+class _Dev:
+    """Stand-in exposing only ``.device`` -- lets us test the guard's device logic."""
+
+    def __init__(self, dev: str) -> None:
+        self.device = torch.device(dev)
+
+
+def test_guard_accepts_unindexed_vs_indexed_same_type() -> None:
+    """`cuda` generator vs `cuda:0` probs must PASS -- the exact case Cell B tripped on."""
+    from specdec.sampling import _assert_generator_device
+
+    _assert_generator_device(_Dev("cuda:0"), _Dev("cuda"))    # probs cuda:0, gen cuda
+    _assert_generator_device(_Dev("cuda"), _Dev("cuda:0"))    # symmetric
+    _assert_generator_device(_Dev("cuda:0"), _Dev("cuda:0"))  # both indexed, match
+
+
+def test_guard_rejects_different_index_multi_gpu() -> None:
+    """`cuda:0` vs `cuda:1` is a genuine multi-GPU mismatch and must FAIL."""
+    from specdec.sampling import _assert_generator_device
+
+    with pytest.raises(RuntimeError, match="INDEX"):
+        _assert_generator_device(_Dev("cuda:0"), _Dev("cuda:1"))
+
+
+def test_guard_still_rejects_cross_type() -> None:
+    """The ORIGINAL bug -- CPU generator vs CUDA probs -- must still be caught."""
+    from specdec.sampling import _assert_generator_device
+
+    with pytest.raises(RuntimeError, match="TYPE"):
+        _assert_generator_device(_Dev("cuda:0"), _Dev("cpu"))
+    with pytest.raises(RuntimeError, match="TYPE"):
+        _assert_generator_device(_Dev("cpu"), _Dev("cuda"))

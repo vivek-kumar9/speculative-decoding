@@ -354,6 +354,14 @@ def load_pair(config: PairConfig | str, device: str | None = None) -> ModelPair:
     draft = draft.to(dev).eval()
     target = target.to(dev).eval()
 
+    # Use the model's ACTUAL parameter device, which carries the index (cuda:0), not
+    # the bare device resolve_device returned (cuda). Downstream, every generator is
+    # created on pair.device, so this makes the RNG device exactly match the tensors'
+    # -- otherwise the generator lands on bare `cuda` while the model is on `cuda:0`,
+    # and although the loosened sampling guard tolerates that, the right fix is for the
+    # devices to genuinely match, not merely type-match.
+    dev = next(target.parameters()).device
+
     # GPT-2 has no pad token; batching needs one and EOS is the conventional pick.
     if target_tok.pad_token_id is None:
         target_tok.pad_token = target_tok.eos_token
