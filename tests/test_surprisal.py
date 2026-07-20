@@ -12,7 +12,23 @@ from __future__ import annotations
 import pytest
 import torch
 
-from specdec.surprisal import probe_domain, sequence_surprisal
+import json
+
+from specdec.surprisal import probe_all, probe_domain, sequence_surprisal
+
+# The exact keys scripts/colab_run_all.py::stage_surprisal reads out of probe_all's
+# return dict. This is the cross-component contract that reached Colab unenforced: the
+# stage read `anchor_unseen_surprisal_nats` / `below_unseen_anchor_nats` from an OLD
+# probe_all that no longer returns them. Pin it here so a rename on either side fails
+# on the Mac, not mid-session. Keep in sync with stage_surprisal.
+STAGE_SURPRISAL_TOPLEVEL_KEYS = {"by_domain"}
+STAGE_SURPRISAL_PERDOMAIN_KEYS = {
+    "prompt_mean_surprisal_nats",
+    "matched_unseen_mean_surprisal_nats",
+    "vs_matched_unseen_delta_nats",
+    "within_source_delta_nats",
+    "probe_strength",
+}
 
 
 @pytest.fixture(scope="module")
@@ -100,3 +116,36 @@ def test_probe_domain_reports_near_zero_delta_for_matched_unseen(gpt2) -> None:
         f"delta {res.within_source_delta:.2f} nats on two unseen halves: the probe "
         "false-flags memorization where there is none"
     )
+
+
+@pytest.mark.needs_model
+def test_probe_all_schema_matches_stage_surprisal(gpt2, tmp_path) -> None:
+    """probe_all must return exactly the keys stage_surprisal reads -- the contract.
+
+    Uses a tiny synthetic prompts dir so it is fast and independent of the real sets.
+    If probe_all or stage_surprisal renames a key, this fails here on the Mac with a
+    clear list of the missing names, instead of a KeyError mid-Colab-session (the
+    device-bug lesson: two machines exercise different paths, so the contract between
+    components must be pinned by a test, not by a run).
+    """
+    model, tok = gpt2
+    for d in ("prose", "code", "math", "chat"):
+        (tmp_path / f"{d}.jsonl").write_text(
+            "\n".join(json.dumps({"text": f"{d} sample sentence number {i} goes here"}) for i in range(3)))
+        (tmp_path / f"{d}_holdout.jsonl").write_text(
+            "\n".join(json.dumps({"text": f"{d} held-out sentence {i} goes here"}) for i in range(3)))
+    # Only the pre-release domains have a same-domain post-release reference.
+    for d in ("prose", "chat"):
+        (tmp_path / f"{d}_ref_post.jsonl").write_text(
+            "\n".join(json.dumps({"text": f"{d} unseen reference sentence {i} here"}) for i in range(3)))
+
+    out = probe_all(model, tok, tmp_path)
+
+    missing_top = STAGE_SURPRISAL_TOPLEVEL_KEYS - out.keys()
+    assert not missing_top, f"probe_all missing top-level keys stage_surprisal reads: {missing_top}"
+    # The stale keys that crashed Cell C must NOT be expected any more.
+    assert "anchor_unseen_surprisal_nats" not in STAGE_SURPRISAL_TOPLEVEL_KEYS
+    for d, v in out["by_domain"].items():
+        missing = STAGE_SURPRISAL_PERDOMAIN_KEYS - v.keys()
+        assert not missing, f"domain {d!r} missing keys stage_surprisal reads: {missing}"
+        assert "below_unseen_anchor_nats" not in STAGE_SURPRISAL_PERDOMAIN_KEYS

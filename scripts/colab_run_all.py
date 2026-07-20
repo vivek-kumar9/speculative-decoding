@@ -245,13 +245,27 @@ def stage_surprisal() -> dict:
     out = {"kind": "contamination_probe", "timing": False, "model": "Qwen2.5-3B-Instruct",
            "colab_release_tag": os.environ.get("COLAB_RELEASE_TAG"), **_env(),
            **probe_all(pair.target, pair.tokenizer, RESULTS.parent / "benchmarks" / "prompts")}
-    anchor = out["anchor_unseen_surprisal_nats"]
-    print(f"anchor (surely-unseen math/code) = {anchor:.2f} nats")
+
+    # The headline metric is vs_matched_unseen_delta (prompt vs SAME-DOMAIN post-release
+    # anchor); << 0 flags whole-source memorisation. math/code have no anchor (their
+    # prompts are already post-release/unseen), so they report within_source_delta only.
+    # probe_strength rides on each row -- read it before trusting a delta (prose is a
+    # gross-memorisation tripwire only, its weak-unseen guarantee documented).
+    print("per-domain contamination probe (same-domain post-release anchor):")
     for d, v in out["by_domain"].items():
-        flag = " <-- FLAG: far below unseen anchor" if v["below_unseen_anchor_nats"] < -0.5 else ""
-        print(f"{d:6s} prompt={v['prompt_mean_surprisal_nats']:.2f} "
-              f"within-source delta={v['within_source_delta_nats']:+.2f} "
-              f"vs-anchor={v['below_unseen_anchor_nats']:+.2f}{flag}")
+        delta = v["vs_matched_unseen_delta_nats"]
+        has_anchor = delta == delta   # not NaN -> a post-release reference exists
+        line = f"{d:6s} prompt={v['prompt_mean_surprisal_nats']:.2f}"
+        if has_anchor:
+            flag = " <-- FLAG: well below same-domain unseen (memorisation)" if delta < -0.5 else ""
+            line += (f" matched_unseen={v['matched_unseen_mean_surprisal_nats']:.2f} "
+                     f"vs_matched_delta={delta:+.2f}{flag}")
+        else:
+            line += (f" within_source_delta={v['within_source_delta_nats']:+.2f} "
+                     "(no post-release anchor; prompts already unseen)")
+        print(line)
+        print(f"        strength: {v['probe_strength']}")
+
     (RESULTS / "surprisal_qwen_colab.json").write_text(json.dumps(out, indent=2))
     return out
 
