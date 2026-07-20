@@ -29,6 +29,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # Running `python benchmarks/run_bench.py` puts benchmarks/ on the path, not the repo
@@ -49,8 +50,32 @@ RESULTS = REPO / "results"
 PROMPTS = REPO / "benchmarks" / "prompts"
 
 WARMUP = 5
-REPEATS = 20
-MAX_NEW = 128
+REPEATS = 20      # --full only
+MAX_NEW = 128     # --full only
+
+# Default (star-ablation) timing knobs: right-sized for one clean free-tier T4 session.
+# n_prompts stays 12 -- per-domain alpha is a headline result and its CI must not widen.
+# repeats is the safe lever: alpha is measured once per prompt OUTSIDE the timing loop
+# (see run_config), so cutting repeats leaves alpha untouched and only widens the
+# timing-median IQR slightly. max_new, by contrast, sets how many accept/reject
+# decisions each prompt contributes to alpha, so trimming it WOULD thin alpha -- hence
+# it is dropped only modestly (128 -> 96), and repeats carries the rest via --repeats.
+STAR_REPEATS = 12
+STAR_MAX_NEW = 96
+
+# Star ablation about an anchor: vary ONE axis at a time instead of the full
+# cross-product. Every curve the write-up needs -- speedup-vs-gamma, cross-domain alpha,
+# temperature -- is still traced, at ~1/7 the config count (12 vs 84). The three axes
+# intersect at the anchor, which is run exactly once (dedup below).
+STAR_ANCHOR = ("prose", 4, 1.0)          # (domain, gamma, temperature)
+STAR_GAMMAS = [1, 2, 3, 4, 5, 6, 8]
+STAR_DOMAINS = ["prose", "code", "math", "chat"]
+STAR_TEMPS = [0.0, 0.7, 1.0]
+
+# --full: the dense cross-product (the original 84-config grid).
+FULL_GAMMAS = [1, 2, 3, 4, 5, 6, 8]
+FULL_TEMPS = [0.0, 0.7, 1.0]
+FULL_DOMAINS = ["prose", "code", "math", "chat"]
 
 # Smoke mode shrinks the loop so the harness LOGIC can be exercised on the Mac dev
 # pair in seconds. Real runs use the full values above; smoke numbers are never
@@ -156,7 +181,7 @@ def ablation_chat_template_common_mode(pair, device, gamma=4, n_per_domain=12, m
 
 
 def run_config(pair, device, domain, gamma, temperature, n_prompts=12, chat_template=True,
-               warmup=WARMUP, repeats=REPEATS, max_new=MAX_NEW) -> dict:
+               warmup=WARMUP, repeats=REPEATS, max_new=MAX_NEW, tag="", verbose=False) -> dict:
     prompts = load_prompts(domain, n_prompts)
     base_tok_s, spec_tok_s = Timing(), Timing()
     base_lat, spec_lat = Timing(), Timing()
@@ -166,6 +191,10 @@ def run_config(pair, device, domain, gamma, temperature, n_prompts=12, chat_temp
     reset_peak_memory(device)
 
     for i, text in enumerate(prompts):
+        if verbose:
+            # Per-prompt heartbeat: at ~1-2 min/prompt this is what tells a live run
+            # apart from a hang. flush=True because Colab block-buffers a long cell.
+            print(f"    {tag} prompt {i + 1}/{len(prompts)} ({time.strftime('%H:%M:%S')})", flush=True)
         ids = render(text, pair.tokenizer, chat_template).to(device)
         cfg = pair.decode_config(max_new_tokens=max_new, temperature=temperature)
         gseed = derive_seed(1234, domain, gamma, i)
@@ -260,16 +289,27 @@ def run_batch_ablation(pair, device, domain="prose", gamma=4,
         rp = generate_speculative_batched(pair.draft, pair.target, ids, mask, cfg, gamma=gamma,
                                           generator=make_generator(1234, device=device), eos_token_id=eos,
                                           pad_token_id=pad, profile=True)
+        # c(B): the decode-step cost ratio AT THIS BATCH SIZE, co-located with the
+        # speedup at this B. This is the whole point of measuring c(B) -- if it falls
+        # toward the ~0.17 FLOP ratio as B grows (draft amortises launch overhead, both
+        # forwards go compute-bound), that shows the B=1 headline c was launch-bound and
+        # the batched speedup story must be read against c(B), not a single scalar.
+        c_b = measure_cost_ratio(pair.draft, pair.target, ids, device,
+                                 warmup=warmup, repeats=repeats, prime_len=64, batch_size=B)
         out[f"B{B}"] = {
             "batch_size": B,
             "baseline_tokens_per_s": base_tps.to_dict(),
             "speculative_tokens_per_s": spec_tps.to_dict(),
             "speedup_median": spec_tps.median / base_tps.median if base_tps.median else float("nan"),
             "gather_fraction_of_iteration": rp.stats["gather_fraction"],
+            "c_at_batch": c_b,
             "peak_memory_bytes": peak_memory_bytes(device),
         }
         print(f"  B={B}: speedup={out[f'B{B}']['speedup_median']:.2f} "
-              f"gather_frac={rp.stats['gather_fraction']:.1%}")
+              f"gather_frac={rp.stats['gather_fraction']:.1%} "
+              f"c(B={B})={c_b['c_measured']:.3f} "
+              f"(draft={c_b['draft_forward_median_s'] * 1e3:.1f}ms "
+              f"target={c_b['target_forward_median_s'] * 1e3:.1f}ms)", flush=True)
     return out
 
 
@@ -280,12 +320,52 @@ def render_text(text: str, tokenizer) -> str:
     return text
 
 
+def build_sweep(smoke: bool, full: bool) -> tuple[list[tuple], str]:
+    """The ordered, deduped list of (domain, gamma, temp) configs to time.
+
+    Default is a STAR ablation about STAR_ANCHOR (vary one axis at a time); --full is the
+    dense cross-product. The anchor is shared by all three star axes, so it is emitted
+    once -- giving 7 (gamma) + 3 (the non-anchor domains) + 2 (the non-anchor temps) = 12.
+    """
+    if smoke:
+        return [("prose", 4, 1.0)], "smoke (1 config)"
+    if full:
+        sweep = [(d, g, t) for d in FULL_DOMAINS for g in FULL_GAMMAS for t in FULL_TEMPS]
+        return sweep, f"FULL cross-product {len(FULL_DOMAINS)}x{len(FULL_GAMMAS)}x{len(FULL_TEMPS)}"
+
+    anchor_d, anchor_g, anchor_t = STAR_ANCHOR
+    seen: dict = {}
+    sweep: list[tuple] = []
+
+    def add(d, g, t) -> None:
+        if (d, g, t) not in seen:
+            seen[(d, g, t)] = True
+            sweep.append((d, g, t))
+
+    for g in STAR_GAMMAS:            # gamma curve   (anchor domain + temp)
+        add(anchor_d, g, anchor_t)
+    for d in STAR_DOMAINS:           # cross-domain  (anchor gamma + temp)
+        add(d, anchor_g, anchor_t)
+    for t in STAR_TEMPS:             # temperature   (anchor domain + gamma)
+        add(anchor_d, anchor_g, t)
+    return sweep, f"STAR ablation (anchor {anchor_d}/g{anchor_g}/T{anchor_t})"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="bench-t4")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--out", default=None)
     ap.add_argument("--smoke", action="store_true", help="tiny run to test the harness logic")
+    ap.add_argument("--full", action="store_true",
+                    help="the full 84-config cross-product at 20 repeats / 128 tok "
+                         "(hours; NOT free-tier). Default is the 18-config star ablation.")
+    ap.add_argument("--repeats", type=int, default=None,
+                    help="override timed repeats (alpha is unaffected -- it is measured "
+                         "once per prompt outside the timing loop). Lower this to fit a "
+                         "slow/contended T4 under budget.")
+    ap.add_argument("--max-new", type=int, default=None, dest="max_new",
+                    help="override max_new_tokens (note: this thins per-prompt alpha).")
     args = ap.parse_args()
 
     set_global_seed(1234, deterministic=False)   # benchmarks measure the fast path
@@ -300,50 +380,83 @@ def main() -> None:
         result = {"provenance": provenance(pair, pair.device), "publishable": publishable,
                   "configs": {}}
 
-    warmup = SMOKE["warmup"] if args.smoke else WARMUP
-    repeats = SMOKE["repeats"] if args.smoke else REPEATS
-    max_new = SMOKE["max_new"] if args.smoke else MAX_NEW
+    if args.smoke:
+        warmup, repeats, max_new = SMOKE["warmup"], SMOKE["repeats"], SMOKE["max_new"]
+    elif args.full:
+        warmup, repeats, max_new = WARMUP, REPEATS, MAX_NEW
+    else:
+        warmup, repeats, max_new = WARMUP, STAR_REPEATS, STAR_MAX_NEW
+    # Explicit CLI overrides win over the mode defaults (tune for the T4's contention).
+    if args.repeats is not None:
+        repeats = args.repeats
+    if args.max_new is not None:
+        max_new = args.max_new
 
-    # A calibration prompt for c.
+    # Headline c: the DECODE-regime cached single-token cost ratio at B=1, cache primed
+    # to 64 tokens (metrics.measure_cost_ratio). This is the launch-bound-regime value;
+    # the compute-bound story is c(B), measured per batch size in the ablation below.
+    print(f"[c] measuring decode-step cost ratio at B=1 (cache primed to 64 tok, "
+          f"{warmup}+{repeats} reps)...", flush=True)
+    _t0 = time.perf_counter()
     calib = render(load_prompts("prose", 1)[0], pair.tokenizer, chat_template=False).to(pair.device)
     result["c"] = measure_cost_ratio(pair.draft, pair.target, calib, pair.device,
-                                     warmup=warmup, repeats=repeats)
+                                     warmup=warmup, repeats=repeats, prime_len=64, batch_size=1)
     _c = result["c"]
-    print(f"c (draft/target forward cost) = {_c['c_measured']:.4f} "
-          f"(IQR {_c['c_iqr']:.4f}, p90 {_c['c_p90']:.4f})")
+    print(f"[c] done in {time.perf_counter() - _t0:.0f}s: "
+          f"c(B=1, launch-bound regime) = {_c['c_measured']:.4f} "
+          f"(IQR {_c['c_iqr']:.4f}, p90 {_c['c_p90']:.4f}); "
+          f"draft={_c['draft_forward_median_s'] * 1e3:.1f}ms target={_c['target_forward_median_s'] * 1e3:.1f}ms",
+          flush=True)
     if _c["c_measured"] > 0.3:
-        print(f"!! c={_c['c_measured']:.3f} is HIGH -- expected ~0.1 for Qwen 0.5B/3B. "
-              "A near-equal-size artifact would change the speedup story; check the pair.")
+        print(f"!! c={_c['c_measured']:.3f} at B=1 -- this is the LAUNCH-BOUND regime "
+              "(both forwards bounded by per-call overhead, not FLOPs; the 0.5B/3B FLOP "
+              "ratio ~0.17 is the compute-bound floor). NOT necessarily a pair artifact. "
+              "Read c(B) in the batch ablation: if it falls toward ~0.17 as B grows, the "
+              "B=1 value was launch-bound and the batched speedup must be read against c(B).",
+              flush=True)
 
     # Chat-template common-mode FIRST -- fail fast on the assumption downstream rests on.
     if "chat_template_common_mode" not in result:
+        print("[chat-template] common-mode ablation (4 domains x 2 modes)...", flush=True)
+        _t0 = time.perf_counter()
         result["chat_template_common_mode"] = ablation_chat_template_common_mode(pair, pair.device, max_new=max_new)
-        print("chat-template:", result["chat_template_common_mode"]["_common_mode"]["verdict"])
+        print(f"[chat-template] done in {time.perf_counter() - _t0:.0f}s -- "
+              f"{result['chat_template_common_mode']['_common_mode']['verdict']}", flush=True)
         out_path.write_text(json.dumps(result, indent=2))
 
-    gammas = [4] if args.smoke else [1, 2, 3, 4, 5, 6, 8]
-    temps = [1.0] if args.smoke else [0.0, 0.7, 1.0]
-    domains = ["prose"] if args.smoke else ["prose", "code", "math", "chat"]
     n_prompts = 2 if args.smoke else 12
-
-    for domain in domains:
-        for gamma in gammas:
-            for temp in temps:
-                key = f"{domain}_g{gamma}_t{temp}"
-                if args.resume and key in result["configs"]:
-                    continue
-                result["configs"][key] = run_config(pair, pair.device, domain, gamma, temp,
-                                                     n_prompts=n_prompts, warmup=warmup,
-                                                     repeats=repeats, max_new=max_new)
-                out_path.write_text(json.dumps(result, indent=2))   # checkpoint every config
-                print(f"  {key}: speedup={result['configs'][key]['speedup_median']:.2f} "
-                      f"alpha={result['configs'][key]['acceptance_rate_alpha']:.3f}")
+    sweep, grid_desc = build_sweep(args.smoke, args.full)
+    total = len(sweep)
+    print(f"\nsweep: {grid_desc} = {total} configs; each = {n_prompts} prompts x "
+          f"({warmup} warmup + {repeats} timed) reps x {max_new} tok, baseline+spec interleaved",
+          flush=True)
+    sweep_t0 = time.perf_counter()
+    for idx, (domain, gamma, temp) in enumerate(sweep, start=1):
+        key = f"{domain}_g{gamma}_t{temp}"
+        if args.resume and key in result["configs"]:
+            print(f"[{idx}/{total}] {key} SKIP (already on disk)", flush=True)
+            continue
+        print(f"[{idx}/{total}] {key} START {time.strftime('%H:%M:%S')}", flush=True)
+        cfg_t0 = time.perf_counter()
+        result["configs"][key] = run_config(pair, pair.device, domain, gamma, temp,
+                                             n_prompts=n_prompts, warmup=warmup,
+                                             repeats=repeats, max_new=max_new,
+                                             tag=f"[{idx}/{total}] {key}", verbose=True)
+        dt = time.perf_counter() - cfg_t0
+        out_path.write_text(json.dumps(result, indent=2))   # checkpoint every config
+        print(f"[{idx}/{total}] {key} DONE in {dt:.0f}s "
+              f"(sweep elapsed {(time.perf_counter() - sweep_t0) / 60:.1f}min): "
+              f"speedup={result['configs'][key]['speedup_median']:.2f} "
+              f"alpha={result['configs'][key]['acceptance_rate_alpha']:.3f}", flush=True)
 
     # Batch-size ablation (uses the ragged-acceptance batched decoder).
     if "batch_ablation" not in result:
         bs = [1, 2, 4] if args.smoke else [1, 2, 4, 8, 16, 32]
+        print(f"\n[batch] ablation + c(B) over B={bs} {time.strftime('%H:%M:%S')}", flush=True)
+        _t0 = time.perf_counter()
         result["batch_ablation"] = run_batch_ablation(
             pair, pair.device, batch_sizes=bs, warmup=warmup, repeats=repeats, max_new=max_new)
+        print(f"[batch] done in {(time.perf_counter() - _t0) / 60:.1f}min", flush=True)
         out_path.write_text(json.dumps(result, indent=2))
 
     print(f"\nwrote {out_path} (publishable={publishable})")
