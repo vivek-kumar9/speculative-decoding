@@ -40,9 +40,8 @@ Produces the publishable numbers:
 
 - `COLAB_RELEASE_TAG` and the environment details (GPU, driver, torch, cuda, attention implementation,
   commit SHA, mask floor).
-- `c`, the draft/target cost ratio, with IQR and p90. The script prints a note if c > 0.3 at B=1. That
-  value is launch-bound, so read it together with `c(B)` from the batch ablation. The FLOP ratio is
-  ~0.17.
+- `c`, the draft/target cost ratio, with IQR and p90. About 0.1 is expected on Qwen
+  0.5B/3B in fp16. The script prints a note if c > 0.3, since that would change the speedup numbers.
 - `gather_fraction_of_iteration` per batch size. Re-aligning the cache costs more as B and length grow,
   like the compute-bound slowdown. If the share stays at a few percent, the speedup curve can be read
   directly. If it grows with B, mention it with the curve. In a smoke run on the dev CPU it was ~1.5% at
