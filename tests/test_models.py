@@ -1,12 +1,9 @@
-"""Config loading and the tokenizer-compatibility assertion.
+"""Tests for config loading and tokenizer compatibility.
 
-The assertion under test is the one that protects against the worst class of bug
-in this project: a draft and target that disagree about the token space. If token
-id 4242 means different things to the two models, the acceptance test compares the
-probabilities of two different symbols. Nothing crashes. The text stays fluent.
-The distribution is simply not the target's.
-
-Model cards claim tokenizer compatibility. This checks it.
+If draft and target disagree about a token id, the acceptance test compares the
+probabilities of two different symbols. Nothing crashes and the text stays fluent, but
+the distribution is not the target's. Model cards claim compatibility, and these tests
+check it.
 """
 
 from __future__ import annotations
@@ -22,7 +19,7 @@ from specdec.models import (
 
 
 # --------------------------------------------------------------------------
-# Config loading -- no model pair may be hardcoded
+# Config loading
 # --------------------------------------------------------------------------
 
 
@@ -42,7 +39,7 @@ def test_bench_config_is_cuda_and_fp16() -> None:
 
 
 def test_all_configs_parse() -> None:
-    """Every committed config must load; a broken one should fail here, not on Colab."""
+    """Every config in the repo must load."""
     from specdec.models import CONFIG_DIR
 
     for path in sorted(CONFIG_DIR.glob("*.yaml")):
@@ -57,7 +54,7 @@ def test_missing_config_lists_alternatives() -> None:
 
 
 # --------------------------------------------------------------------------
-# The tokenizer assertion
+# Tokenizer compatibility
 # --------------------------------------------------------------------------
 
 
@@ -93,7 +90,7 @@ def test_identical_vocabs_pass() -> None:
 
 
 def test_vocab_ordering_does_not_affect_fingerprint() -> None:
-    """The hash must depend on the mapping, not on dict insertion order."""
+    """The hash must not depend on dict order."""
     a = _FakeTokenizer({"a": 0, "b": 1})
     b = _FakeTokenizer({"b": 1, "a": 0})
     assert_tokenizer_compatible(a, b)
@@ -108,10 +105,9 @@ def test_different_vocab_size_is_caught() -> None:
 
 
 def test_reassigned_token_id_is_caught() -> None:
-    """Same tokens, same size, different ids -- the subtle, dangerous case.
+    """Same tokens, same size, different ids.
 
-    A size check alone would pass this. It is exactly the failure that silently
-    corrupts the acceptance test, so the fingerprint covers the full mapping.
+    A size check would pass this, so the fingerprint covers the full mapping.
     """
     with pytest.raises(TokenizerMismatch, match="different ids"):
         assert_tokenizer_compatible(
@@ -132,10 +128,10 @@ def test_model_vocab_size_mismatch_is_caught() -> None:
 
 
 def test_embedding_padding_is_allowed() -> None:
-    """config.vocab_size > len(tokenizer) is legitimate (padded embeddings).
+    """config.vocab_size > len(tokenizer) is allowed (padded embeddings).
 
-    Requiring exact equality here would reject real, correct model pairs, so we
-    require the two models to agree with each other and to cover the tokenizer.
+    Requiring equality would reject valid pairs, so the two models have to agree with
+    each other and cover the tokenizer.
     """
     vocab = {f"t{i}": i for i in range(50257)}
     info = assert_tokenizer_compatible(
@@ -148,7 +144,7 @@ def test_embedding_padding_is_allowed() -> None:
 
 
 def test_model_vocab_smaller_than_tokenizer_is_caught() -> None:
-    """Tokens with no logit would index out of the probability vector."""
+    """Tokens without a logit would index past the end of the probability vector."""
     vocab = {f"t{i}": i for i in range(100)}
     with pytest.raises(TokenizerMismatch, match="smaller than the tokenizer"):
         assert_tokenizer_compatible(
@@ -163,7 +159,7 @@ def test_model_vocab_smaller_than_tokenizer_is_caught() -> None:
 
 @pytest.mark.needs_model
 def test_real_dev_pair_shares_a_tokenizer() -> None:
-    """The real dev pair shares a vocabulary -- verified, not taken from the card."""
+    """The dev pair really shares a vocabulary."""
     transformers = pytest.importorskip("transformers")
     cfg = load_config("dev")
     draft = transformers.AutoTokenizer.from_pretrained(cfg.draft_model)
@@ -173,38 +169,35 @@ def test_real_dev_pair_shares_a_tokenizer() -> None:
 
 
 # --------------------------------------------------------------------------
-# The mask floor must not swallow EOS -- and the dev pair cannot tell you
+# The mask floor must not cover EOS
 # --------------------------------------------------------------------------
 #
-# On Qwen2.5 len(tokenizer) (includes added specials) and tokenizer.vocab_size
-# (excludes them) differ, and the specials -- including EOS -- live in the gap.
-# Masking at vocab_size masks EOS: generation never terminates, and every test
-# still passes because they all bound on max_new_tokens. gpt2 hides this: all three
-# numbers coincide at 50257. So these cases are synthetic, with the specials placed
-# in the gap deliberately.
+# On Qwen2.5, len(tokenizer) includes the added special tokens and tokenizer.vocab_size
+# doesn't. EOS is one of them. Masking at vocab_size would mask EOS, so generation would
+# never stop, and the tests would still pass because they all stop at max_new_tokens. On
+# gpt2 all three numbers are 50257, so these cases use a synthetic tokenizer.
 
 
 def _padded_tok(n_base: int, n_specials: int, model_pad: int):
-    """A tokenizer whose specials sit ABOVE the base vocab, like Qwen2.5.
+    """A tokenizer whose special tokens are above the base vocab, as in Qwen2.5.
 
-    get_vocab() returns base + specials (total n_base + n_specials), which is the
-    correct floor. tokenizer.vocab_size (the WRONG floor) would be n_base, below the
-    specials.
+    get_vocab() returns base + specials (n_base + n_specials), which is the correct
+    floor. tokenizer.vocab_size would be n_base, which is below the specials.
     """
     total = n_base + n_specials
     vocab = {f"t{i}": i for i in range(total)}
-    special_ids = list(range(n_base, total))  # specials occupy the gap
+    special_ids = list(range(n_base, total))  # specials are between the two
     tok = _FakeTokenizer(vocab, eos_token_id=n_base, all_special_ids=special_ids)
     return tok, _FakeModel(total + model_pad)
 
 
 def test_mask_floor_includes_special_tokens() -> None:
-    """The floor is len(get_vocab()), which sits above every special. EOS is safe."""
+    """The floor is len(get_vocab()), which is above every special token, so EOS is safe."""
     tok, model = _padded_tok(n_base=100, n_specials=4, model_pad=8)
     info = assert_tokenizer_compatible(tok, _FakeTokenizer(tok.get_vocab(),
                                        eos_token_id=100, all_special_ids=[100, 101, 102, 103]),
                                        model, model)
-    assert info["mask_id_floor"] == 104            # base + specials, NOT 100
+    assert info["mask_id_floor"] == 104  # base + specials, not 100
     assert info["mask_id_floor_source"] == "len(tokenizer.get_vocab())"
     assert info["eos_token_id"] < info["mask_id_floor"]
     assert info["max_special_id"] < info["mask_id_floor"]
@@ -212,12 +205,12 @@ def test_mask_floor_includes_special_tokens() -> None:
 
 
 def test_floor_that_would_mask_eos_is_rejected() -> None:
-    """If a special (here EOS) lands at/above the floor, loading must fail loudly.
+    """If a special token (here EOS) is at or above the floor, loading must fail.
 
-    Constructed so get_vocab() does NOT include the specials -- i.e. someone used
-    the vocab_size-style count -- putting EOS at the floor. The guard must catch it.
+    Here get_vocab() leaves out the specials, as if vocab_size had been used, which puts
+    EOS at the floor.
     """
-    vocab = {f"t{i}": i for i in range(100)}       # base only, specials NOT in vocab
+    vocab = {f"t{i}": i for i in range(100)}       # base only, specials not in vocab
     tok = _FakeTokenizer(vocab, eos_token_id=100, all_special_ids=[100, 101])
     model = _FakeModel(128)
     with pytest.raises(TokenizerMismatch, match="never terminates"):

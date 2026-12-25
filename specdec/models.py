@@ -1,11 +1,9 @@
-"""Model-pair loading, tokenizer compatibility, and config resolution.
+"""Model-pair loading, tokenizer compatibility and config resolution.
 
-Speculative decoding is only correct if the draft and target share an identical
-token space. If they disagree about even one token id, the acceptance test
-compares probabilities of two different symbols -- and the failure is silent,
-because the output is still fluent text drawn from *some* distribution, just not
-the target's. Model cards are not a trustworthy source for this, so
-:func:`assert_tokenizer_compatible` checks the actual vocabularies.
+Draft and target must have exactly the same token ids. If they differ, the acceptance
+test compares the probabilities of two different symbols. The output would still be
+fluent text, but not from the target's distribution. :func:`assert_tokenizer_compatible`
+checks the actual vocabularies and doesn't rely on model cards.
 """
 
 from __future__ import annotations
@@ -28,7 +26,7 @@ CONFIG_DIR = REPO_ROOT / "configs"
 
 @dataclass(frozen=True)
 class PairConfig:
-    """A resolved draft/target experiment configuration."""
+    """A draft/target experiment configuration."""
 
     name: str
     draft_model: str
@@ -53,11 +51,10 @@ class PairConfig:
 
 
 def load_config(name_or_path: str) -> PairConfig:
-    """Load a YAML config by name (``dev``) or explicit path.
+    """Load a YAML config by name (``dev``) or path.
 
-    Configs live in ``configs/`` and are selected with ``--config`` so that the
-    same command line runs on the M1 and on Colab. Nothing in this package
-    hardcodes a model pair.
+    Configs are in ``configs/`` and are picked with ``--config``, so the same command
+    works on the M1 and on Colab.
     """
     path = Path(name_or_path)
     if not path.exists():
@@ -83,8 +80,7 @@ def load_config(name_or_path: str) -> PairConfig:
         dtype=data.get("dtype", "auto"),
         device=data.get("device", "auto"),
         seed=int(data.get("seed", 1234)),
-        # Explicit default rather than letting transformers pick. See
-        # assert_attention_implementation for why this is not a detail.
+        # Set explicitly. See assert_attention_implementation for the reason.
         attn_implementation=data.get("attn_implementation", "sdpa"),
         notes=data.get("notes", ""),
         raw=data,
@@ -94,10 +90,8 @@ def load_config(name_or_path: str) -> PairConfig:
 def _vocab_fingerprint(tokenizer: PreTrainedTokenizerBase) -> str:
     """A stable hash of a tokenizer's full token->id mapping.
 
-    Sorted by id then token so the digest is independent of dict ordering. This
-    compares the *entire* mapping, not just its size: two tokenizers can share a
-    vocab_size while disagreeing on assignments, which is precisely the failure
-    mode that would corrupt the acceptance test.
+    Sorted by id and then token, so dict order doesn't matter. The whole mapping is
+    hashed because two tokenizers can have the same vocab_size with different ids.
     """
     vocab = tokenizer.get_vocab()
     payload = json.dumps(sorted(vocab.items(), key=lambda kv: (kv[1], kv[0])))
@@ -105,7 +99,7 @@ def _vocab_fingerprint(tokenizer: PreTrainedTokenizerBase) -> str:
 
 
 class TokenizerMismatch(AssertionError):
-    """Raised when a draft/target pair do not share an identical token space."""
+    """Raised when a draft and target don't have the same token ids."""
 
 
 def assert_tokenizer_compatible(
@@ -114,20 +108,18 @@ def assert_tokenizer_compatible(
     draft_model: PreTrainedModel | None = None,
     target_model: PreTrainedModel | None = None,
 ) -> dict[str, Any]:
-    """Verify draft and target share one token space. Raises on mismatch.
+    """Check that draft and target have the same token ids. Raises if not.
 
-    Checks, in order of how badly each would corrupt results:
+    Checks:
 
-    1. Full vocab fingerprint equality (token -> id maps identical).
-    2. ``config.vocab_size`` equality, when models are supplied.
+    1. The full token -> id maps are identical.
+    2. ``config.vocab_size`` is equal, when models are given.
 
-    Note on (2): a model's ``config.vocab_size`` may legitimately *exceed*
-    ``len(tokenizer)`` -- embeddings are often padded up to a multiple of 64 for
-    kernel efficiency, leaving unreachable rows. So we require the two models to
-    agree with each other, and require each to cover the tokenizer, rather than
-    demanding exact equality with the tokenizer.
+    On (2): ``config.vocab_size`` can be larger than ``len(tokenizer)``, because
+    embeddings are often padded to a multiple of 64. So the two models have to agree
+    with each other and each has to cover the tokenizer.
 
-    Returns a provenance dict for the results JSON.
+    Returns a dict for the results JSON.
     """
     draft_fp = _vocab_fingerprint(draft_tokenizer)
     target_fp = _vocab_fingerprint(target_tokenizer)
@@ -173,20 +165,17 @@ def assert_tokenizer_compatible(
         info["model_vocab_size"] = d_size
         info["vocab_padding"] = d_size - tok_size
 
-        # The floor above which logits are untrained padding and must be masked.
-        # ONE value, shared by both models: masking them asymmetrically would change
-        # p' relative to q' and silently corrupt the acceptance ratio. Recorded so
-        # any result is traceable to the support it was sampled from.
+        # Logits from this index up are untrained padding and must be masked. Both
+        # models use the same value, since masking them differently would change p'
+        # relative to q' and break the acceptance ratio.
         #
-        # The floor is len(tokenizer.get_vocab()), which INCLUDES added special
-        # tokens -- NOT tokenizer.vocab_size, which excludes them. On Qwen2.5 those
-        # are different numbers and the specials (<|endoftext|>, <|im_start|>,
-        # <|im_end|>) live in the gap. Masking at vocab_size would mask EOS: every
-        # generation would run to max_new_tokens and every test would still pass,
-        # because they all bound on max_new_tokens rather than observing EOS. The
-        # source attribute is recorded, and the guard below fires if EOS or any
-        # special ever lands at or above the floor. gpt2 hides this entirely --
-        # all three numbers coincide at 50257 -- so the guard is what protects it.
+        # It is len(tokenizer.get_vocab()), which includes the added special tokens.
+        # tokenizer.vocab_size leaves them out. On Qwen2.5 the two differ, and
+        # <|endoftext|>, <|im_start|> and <|im_end|> sit in between, so masking at
+        # vocab_size would mask EOS. Every generation would run to max_new_tokens, and
+        # the tests would still pass because they all stop there anyway. The check below
+        # raises if EOS or any special token is at or above the floor. gpt2 can't show
+        # this problem, because all three numbers are 50257.
         floor = tok_size
         info["mask_id_floor"] = floor
         info["mask_id_floor_source"] = "len(tokenizer.get_vocab())"
@@ -201,7 +190,7 @@ def assert_tokenizer_compatible(
                 f"mask_id_floor={floor} would mask special token id(s) "
                 f"{sorted(set(above))} (eos={eos}). Masking these to -inf removes "
                 "EOS from the support and generation never terminates. The floor "
-                "must sit ABOVE every real token, specials included -- use "
+                "must be above every real token, including special tokens. Use "
                 "len(tokenizer) / len(get_vocab()), never tokenizer.vocab_size."
             )
         info["eos_token_id"] = eos
@@ -222,26 +211,20 @@ def assert_tokenizer_compatible(
 
 
 class AttentionImplementationError(AssertionError):
-    """Raised when the resolved attention kernel is wrong or unusable."""
+    """Raised when the attention implementation in use is wrong or can't be used."""
 
 
 def assert_attention_implementation(
     model: PreTrainedModel, requested: str, device: torch.device
 ) -> str:
-    """Verify the attention kernel that actually got installed, and return it.
+    """Check which attention implementation was actually loaded, and return it.
 
-    Why this is not a detail. The attention implementation is a first-class
-    experimental variable: eager and sdpa have materially different tokens/sec, so
-    an unrecorded default silently invalidates any comparison across sessions or
-    machines. Worse, the default is chosen by transformers based on what happens to
-    be installed, which means it can change under you between two runs of the
-    "same" benchmark. So it is requested explicitly, verified after load, and
-    recorded into every results JSON.
+    eager and sdpa run at different speeds, and transformers picks the default from what
+    is installed, so it can change between two runs of the same benchmark. It is
+    therefore set explicitly, checked after load and saved in every results JSON.
 
-    flash_attention_2 is rejected outright on this project's benchmark hardware:
-    the T4 is Turing (SM 7.5) and FA2 requires Ampere (SM 8.0) or newer. If it ever
-    resolved to FA2 here, it would either fail at runtime or -- worse -- indicate we
-    are not on the hardware we think we are.
+    flash_attention_2 is rejected. The T4 is Turing (SM 7.5) and FA2 needs Ampere (SM
+    8.0) or newer, so seeing it would mean the hardware isn't what this run expects.
     """
     resolved = getattr(model.config, "_attn_implementation", None)
     if resolved is None:
@@ -268,7 +251,7 @@ def assert_attention_implementation(
 
 @dataclass
 class ModelPair:
-    """A loaded draft/target pair sharing one tokenizer."""
+    """A loaded draft/target pair with one tokenizer."""
 
     draft: PreTrainedModel
     target: PreTrainedModel
@@ -286,17 +269,15 @@ class ModelPair:
     def mask_id_floor(self) -> int:
         """Logits at or above this index are untrained padding and must be masked.
 
-        Thread this into DecodeConfig. It is a property of the pair, not a
-        preference: on a padded-vocab model the residual can otherwise emit an id
-        that decodes to nothing. See sampling.apply_sampling_transform.
+        Pass it to DecodeConfig. Without it, a model with a padded vocabulary can emit
+        an id that doesn't decode. See sampling.apply_sampling_transform.
         """
         return int(self.compat["mask_id_floor"])
 
     def decode_config(self, **kwargs) -> "DecodeConfig":
-        """Build a DecodeConfig with mask_id_floor already correct for this pair.
+        """Build a DecodeConfig with the right mask_id_floor for this pair.
 
-        Exists so the mask cannot be forgotten. Constructing DecodeConfig by hand
-        against a padded-vocab pair is the bug; this is the path that isn't.
+        Use this and don't build DecodeConfig by hand, so the mask can't be forgotten.
         """
         from .baseline import DecodeConfig
 
@@ -308,11 +289,9 @@ class ModelPair:
 
 
 def load_pair(config: PairConfig | str, device: str | None = None) -> ModelPair:
-    """Load a draft/target pair, asserting tokenizer compatibility at load time.
+    """Load a draft/target pair and check that the tokenizers match.
 
-    The compatibility assertion runs here, once, rather than being left to the
-    decoding loop to discover. ``device``/``dtype`` come from the config unless
-    explicitly overridden.
+    ``device`` and ``dtype`` come from the config unless given here.
     """
     cfg = load_config(config) if isinstance(config, str) else config
     dev = resolve_device(device or cfg.device)
@@ -321,9 +300,8 @@ def load_pair(config: PairConfig | str, device: str | None = None) -> ModelPair:
     draft_tok = AutoTokenizer.from_pretrained(cfg.draft_model)
     target_tok = AutoTokenizer.from_pretrained(cfg.target_model)
 
-    # Never rely on the default attention kernel: transformers picks it from what
-    # happens to be installed, so it can change between two runs of the "same"
-    # benchmark and silently move tokens/sec.
+    # Don't use the default attention implementation. transformers picks it from what is
+    # installed, so it can change between runs.
     draft = AutoModelForCausalLM.from_pretrained(
         cfg.draft_model, dtype=dtype, attn_implementation=cfg.attn_implementation
     )
@@ -339,9 +317,9 @@ def load_pair(config: PairConfig | str, device: str | None = None) -> ModelPair:
         target, cfg.attn_implementation, dev
     )
 
-    # GQA vs MHA changes the KV cache's head dimension, which is what crop()
-    # operates on. Recorded so a rollback result is traceable to the cache shape it
-    # was verified against, rather than assumed to transfer across architectures.
+    # GQA and MHA have different head dimensions in the KV cache, which is what crop()
+    # works on. Saved so a rollback result can be matched to the cache shape it was
+    # tested on.
     for role, m in (("draft", draft), ("target", target)):
         n_heads = getattr(m.config, "num_attention_heads", None)
         n_kv = getattr(m.config, "num_key_value_heads", n_heads)
@@ -354,15 +332,12 @@ def load_pair(config: PairConfig | str, device: str | None = None) -> ModelPair:
     draft = draft.to(dev).eval()
     target = target.to(dev).eval()
 
-    # Use the model's ACTUAL parameter device, which carries the index (cuda:0), not
-    # the bare device resolve_device returned (cuda). Downstream, every generator is
-    # created on pair.device, so this makes the RNG device exactly match the tensors'
-    # -- otherwise the generator lands on bare `cuda` while the model is on `cuda:0`,
-    # and although the loosened sampling guard tolerates that, the right fix is for the
-    # devices to genuinely match, not merely type-match.
+    # Use the device of the model's parameters, which has the index (cuda:0).
+    # resolve_device returns plain cuda. Every generator is created on pair.device, so
+    # this keeps the RNG and the tensors on the same device.
     dev = next(target.parameters()).device
 
-    # GPT-2 has no pad token; batching needs one and EOS is the conventional pick.
+    # GPT-2 has no pad token. Batching needs one, and EOS is the usual choice.
     if target_tok.pad_token_id is None:
         target_tok.pad_token = target_tok.eos_token
 

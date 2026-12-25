@@ -1,20 +1,15 @@
 """Shared test configuration.
 
-Hermetic by default
--------------------
-The suite runs with ``HF_HUB_OFFLINE=1`` unless told otherwise. This is not a
-micro-optimisation. Measured on the dev machine, the same 101 tests take:
+The suite runs with ``HF_HUB_OFFLINE=1`` unless told otherwise. On the dev machine, the
+same 101 tests take:
 
-    ~31s   with HF_HUB_OFFLINE=1   (cached weights, no network)
-    ~360s  without it              (every from_pretrained does a metadata roundtrip)
+  ~31s   with HF_HUB_OFFLINE=1   (cached weights, no network)
+  ~360s  without it              (every from_pretrained checks metadata online)
 
-The compute is identical; the ~11x difference is entirely network latency. Without
-this, "does the suite fit in 5 minutes?" would be a question about the developer's
-connection rather than about the code, and the answer would change from cafe to
-cafe. A correctness suite whose runtime depends on the network is one people stop
-running.
+The difference is only network latency. Offline, the runtime depends on the code and not
+on the connection.
 
-Set ``SPECDEC_ALLOW_DOWNLOAD=1`` to permit fetching (see ``make fetch-models``).
+Set ``SPECDEC_ALLOW_DOWNLOAD=1`` to allow downloads (see ``make fetch-models``).
 """
 
 from __future__ import annotations
@@ -23,14 +18,12 @@ import os
 
 import pytest
 
-# Must be set before transformers/huggingface_hub read it at import time.
+# Must be set before transformers/huggingface_hub is imported.
 if os.environ.get("SPECDEC_ALLOW_DOWNLOAD") != "1":
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-# The suite is CPU-only by policy: correctness must not depend on a backend whose
-# numerics this project does not validate. MPS fp16 in particular has accumulation
-# quirks that would make the chi-square test flake intermittently -- and an
-# intermittent correctness failure costs days to diagnose and teaches nothing.
+# The suite only uses the CPU. fp16 accumulation on MPS could make the chi-square test
+# fail now and then, and such failures are slow to track down.
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 
 
@@ -44,28 +37,25 @@ def is_cached(repo: str) -> bool:
 def require_model(repo: str) -> None:
     """Skip the calling test unless ``repo``'s weights are cached locally.
 
-    Checked per-model rather than as one blanket gate, so a test that only needs
-    gpt2 -- including the greedy-parity gate -- is not held hostage to a weight
-    file it never touches.
-
-    The message is actionable on purpose. A bare connection-error traceback from
-    inside huggingface_hub tells a reader nothing about what to do next.
+    Checked per model, so a test that only needs gpt2 still runs when other weights are
+    missing. The message says what to do, which a connection error from huggingface_hub
+    wouldn't.
     """
     if os.environ.get("SPECDEC_ALLOW_DOWNLOAD") == "1":
         return
     if not is_cached(repo):
         pytest.skip(
             f"weights for {repo!r} are not cached; run `make fetch-models` "
-            "(the suite is offline by default -- see tests/conftest.py)"
+            "(the suite is offline by default, see tests/conftest.py)"
         )
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _seed_everything():
-    """Pin the global RNG once per session.
+    """Set the global RNG once per session.
 
-    Tests that care about a specific stream thread their own explicit generator;
-    this only covers incidental randomness (model init, library internals).
+    Tests that need a specific stream use their own generator. This only covers
+    incidental randomness such as model init.
     """
     from specdec.seeding import set_global_seed
 

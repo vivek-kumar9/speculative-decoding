@@ -1,11 +1,9 @@
-"""Phase 2: the speculative decoder, with rollback coverage forced not sampled.
+"""Phase 2: tests for the speculative decoder.
 
-The headline tests drive a :class:`ScriptedDraft` against a *real* target so the
-accepted count is exactly ``n`` for every ``n`` in ``0..gamma``. That covers every
-rollback path -- immediate rejection, partial acceptance, full accept with bonus
-token -- deterministically. A real draft would exercise those paths only as often
-as it happened to disagree with the target, which is coverage by luck: the better
-the draft, the *less* the rollback machinery gets tested.
+The main tests run a :class:`ScriptedDraft` against a real target, so the accepted count
+is exactly ``n`` for every ``n`` in ``0..gamma``. This covers every rollback path:
+immediate rejection, partial acceptance, and full accept with a bonus token. With a real
+draft, coverage would depend on how often it disagrees with the target.
 """
 
 from __future__ import annotations
@@ -35,7 +33,7 @@ GAMMA = 4
 
 
 def _greedy_script(model, ids: torch.Tensor, length: int) -> tuple[dict[int, int], list[int]]:
-    """A script that agrees with the target everywhere, keyed by absolute position."""
+    """A script that always agrees with the target, keyed by absolute position."""
     agree = target_greedy_continuation(model, ids, length)
     start = ids.shape[1]
     return {start + j: tok for j, tok in enumerate(agree)}, agree
@@ -49,10 +47,10 @@ def _greedy_script(model, ids: torch.Tensor, length: int) -> tuple[dict[int, int
 @pytest.mark.needs_model
 @pytest.mark.parametrize("n_accept", [0, 1, 2, 3, 4])
 def test_forced_acceptance_count(gpt2, n_accept: int) -> None:
-    """Drive acceptance to exactly ``n_accept``, covering every rollback path.
+    """Force acceptance of exactly ``n_accept`` tokens, to cover every rollback path.
 
     n=0     : immediate rejection -> correction token, full rollback of the draft.
-    n=gamma : full accept -> bonus token, draft cache legitimately one short.
+    n=gamma : full accept -> bonus token, draft cache one short.
     between : partial rollback.
     """
     model, tok = gpt2
@@ -73,7 +71,7 @@ def test_forced_acceptance_count(gpt2, n_accept: int) -> None:
         draft,
         model,
         ids,
-        # Exactly one iteration's worth, so the forced count is unambiguous.
+        # Exactly one iteration, so the forced count is clear.
         DecodeConfig(max_new_tokens=n_accept + 1, temperature=0.0, strict=True),
         gamma=GAMMA,
         eos_token_id=None,
@@ -93,11 +91,9 @@ def test_forced_acceptance_count(gpt2, n_accept: int) -> None:
 def test_forced_rollback_emits_target_greedy_tokens(gpt2, n_accept: int) -> None:
     """Whatever the draft proposes, the emitted tokens are the target's greedy ones.
 
-    This is the payload of the rollback test. After a forced rejection at position
-    n, the correction must be the target's argmax -- i.e. the residual collapsed
-    correctly AND the cache was rolled back to the right place. A stale cache would
-    still emit *a* token; it would just be the argmax of a contaminated context,
-    which is precisely the silent failure mode.
+    After a forced rejection at position n, the correction must be the target's argmax.
+    That needs the right residual and a cache rolled back to the right place. With a
+    stale cache the decoder would still emit a token, but the wrong one.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
@@ -127,12 +123,11 @@ def test_forced_rollback_emits_target_greedy_tokens(gpt2, n_accept: int) -> None
 
 @pytest.mark.needs_model
 def test_full_accept_leaves_draft_cache_one_short_and_recovers(gpt2) -> None:
-    """The n=gamma case: the draft legitimately lags, then catches up for free.
+    """n=gamma: the draft is one behind, then catches up.
 
-    The draft never processes its own final proposal, so after a full accept its
-    cache is one behind the committed prefix. The next iteration feeds two tokens
-    instead of one -- still a single forward pass, so the catch-up costs nothing.
-    Mishandled, the draft would silently attend over a short context.
+    The draft never processes its own last proposal, so after a full accept its cache is
+    one behind the committed prefix. The next iteration feeds two tokens in one forward
+    pass. If this went wrong, the draft would run on a context that is too short.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
@@ -143,7 +138,7 @@ def test_full_accept_leaves_draft_cache_one_short_and_recovers(gpt2) -> None:
         draft,
         model,
         ids,
-        # Two full-accept iterations: the second must have caught up correctly.
+        # Two full-accept iterations, so the second one has to catch up.
         DecodeConfig(max_new_tokens=2 * (GAMMA + 1), temperature=0.0, strict=True),
         gamma=GAMMA,
         eos_token_id=None,
@@ -155,24 +150,17 @@ def test_full_accept_leaves_draft_cache_one_short_and_recovers(gpt2) -> None:
 
 
 # --------------------------------------------------------------------------
-# alpha (accepted/EVALUATED) vs draft_efficiency (accepted/PROPOSED)
+# alpha (accepted/evaluated) vs draft_efficiency (accepted/proposed)
 # --------------------------------------------------------------------------
 #
-# Conflating these silently corrupts the theory comparison. Leviathan Def. 3.1
-# makes beta a per-position CONDITIONAL acceptance probability, so only positions
-# actually put through the acceptance test belong in alpha's denominator. The loop
-# breaks at the first rejection, so tokens drafted after it were never tested --
-# counting them would bias alpha low, increasingly so as gamma grows, and the
-# resulting Eq. 1 mismatch would invite an invented explanation.
+# Leviathan Def. 3.1 defines beta as a conditional acceptance probability per position,
+# so only positions that were tested count for alpha. The loop stops at the first
+# rejection, and tokens drafted after it were never tested. Counting them would make
+# alpha too low, more so as gamma grows.
 
 
 def test_stats_alpha_uses_evaluated_not_proposed() -> None:
-    """Unit test of the distinction, with no model involved.
-
-    alpha's denominator is the positions actually tested; draft_efficiency's is
-    every token the draft generated. Pinned here in pure arithmetic so the
-    definition cannot drift underneath the integration tests.
-    """
+    """The two ratios, checked with plain numbers and no model."""
     from specdec.speculative import SpecStats
 
     s = SpecStats(proposed=4, evaluated=2, accepted=1, rejections=1)
@@ -183,12 +171,11 @@ def test_stats_alpha_uses_evaluated_not_proposed() -> None:
 @pytest.mark.needs_model
 @pytest.mark.parametrize("n_accept", [0, 1, 2, 3, 4])
 def test_evaluated_equals_accepted_plus_rejections(gpt2, n_accept: int) -> None:
-    """The exact invariant: every tested position is either accepted or the reject.
+    """Every tested position is either accepted or the one rejection.
 
-    Asserted as a relationship rather than as absolute counts, because the token
-    budget clamps this_gamma on the final iteration -- so hardcoding
-    ``proposed == GAMMA`` would be testing the test's own arithmetic rather than
-    the decoder's. (That is exactly how the first version of this test failed.)
+    This is checked as a relation and not with fixed counts, because the token budget
+    can clamp this_gamma on the last iteration, so ``proposed == GAMMA`` doesn't always
+    hold.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
@@ -209,20 +196,18 @@ def test_evaluated_equals_accepted_plus_rejections(gpt2, n_accept: int) -> None:
     )
     s = r.stats
     assert s["evaluated_draft_tokens"] == s["accepted_draft_tokens"] + s["rejections"]
-    # Nothing untested may enter alpha's denominator.
+    # Untested positions must not count for alpha.
     assert s["evaluated_draft_tokens"] <= s["proposed_draft_tokens"]
-    # At most one rejection per iteration: the loop breaks at the first.
+    # At most one rejection per iteration.
     assert s["rejections"] <= s["iterations"]
 
 
 @pytest.mark.needs_model
 def test_alpha_exceeds_efficiency_when_draft_work_is_wasted(gpt2) -> None:
-    """With a rejection at gamma>1, alpha must be strictly above draft_efficiency.
+    """With a rejection at gamma>1, alpha must be higher than draft_efficiency.
 
-    The tokens drafted after the rejection were generated (so they cost forward
-    passes and count as proposed) but never tested (so they must not count against
-    alpha). If the two ratios were equal here, alpha would be carrying wasted work
-    in its denominator -- the bug this separation exists to prevent.
+    The tokens drafted after the rejection cost forward passes, so they count as
+    proposed. They were never tested, so they must not count against alpha.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
@@ -266,11 +251,10 @@ def test_full_accept_evaluates_every_position(gpt2) -> None:
 
 @pytest.mark.needs_model
 def test_alpha_and_efficiency_coincide_at_gamma_one(gpt2) -> None:
-    """At gamma=1 the two ratios are identical -- which is why the bug hid.
+    """At gamma=1 the two ratios are the same.
 
-    Every iteration drafts exactly one token and tests exactly that token, so
-    evaluated == proposed and the estimators agree. They diverge only for gamma>1,
-    so a gamma=1 measurement can never reveal the difference.
+    Every iteration drafts one token and tests it, so evaluated == proposed. They only
+    differ for gamma>1.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
@@ -291,24 +275,20 @@ def test_alpha_and_efficiency_coincide_at_gamma_one(gpt2) -> None:
 
 
 # --------------------------------------------------------------------------
-# The invariant actually fires
+# The cache length check works
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.needs_model
 def test_strict_mode_catches_a_draft_that_does_not_advance_its_cache(gpt2) -> None:
-    """A draft that skips its cache update must trip the invariant, not pass quietly.
-
-    The negative control for the cache machinery: if strict mode cannot detect a
-    cache that fell behind, it is not protecting anything.
-    """
+    """A draft that skips its cache update must be caught in strict mode."""
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
     script, _ = _greedy_script(model, ids, 4 * GAMMA)
 
     class BrokenDraft(ScriptedDraft):
         def __call__(self, input_ids, past_key_values=None, use_cache=True, **kw):
-            # Never advance the cache: the classic "forgot to update" bug.
+            # Never advance the cache.
             return super().__call__(input_ids, past_key_values=None, use_cache=False, **kw)
 
     draft = BrokenDraft(script, vocab_size=model.config.vocab_size)
@@ -324,16 +304,15 @@ def test_strict_mode_catches_a_draft_that_does_not_advance_its_cache(gpt2) -> No
 
 
 # --------------------------------------------------------------------------
-# Forward-pass accounting -- the speedup story depends on it
+# Forward-pass counts
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.needs_model
 def test_one_target_pass_per_iteration(gpt2) -> None:
-    """gamma+1 distributions come from ONE target pass. That is the whole algorithm.
+    """gamma+1 distributions come from one target pass.
 
-    If this ever became one pass per token, the implementation would be vanilla
-    decoding wearing a costume and every speedup number would measure nothing.
+    With one pass per token this would just be normal decoding.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
@@ -356,7 +335,7 @@ def test_one_target_pass_per_iteration(gpt2) -> None:
 @pytest.mark.needs_model
 @pytest.mark.parametrize("budget", [1, 2, 3, 5, 7])
 def test_never_overruns_max_new_tokens(gpt2, budget: int) -> None:
-    """The draft must not overrun the budget: gamma can exceed what is left."""
+    """The draft must stay within the budget: gamma can be larger than what is left."""
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
     script, _ = _greedy_script(model, ids, 4 * GAMMA)
@@ -374,7 +353,7 @@ def test_never_overruns_max_new_tokens(gpt2, budget: int) -> None:
 
 
 # --------------------------------------------------------------------------
-# Integration against a REAL draft
+# With a real draft
 # --------------------------------------------------------------------------
 
 
@@ -394,7 +373,7 @@ def test_gamma_one_matches_baseline_greedy(gpt2) -> None:
         gamma=1, eos_token_id=None,
     )
     assert spec.new_tokens[0].tolist() == base.new_tokens[0].tolist()
-    # A model drafting for itself always agrees, so nothing is ever rejected.
+    # A model drafting for itself always agrees, so nothing is rejected.
     assert spec.stats["acceptance_rate_alpha"] == 1.0
 
 
@@ -406,25 +385,22 @@ def test_gamma_one_matches_baseline_greedy(gpt2) -> None:
 class _PaddedDraft(ScriptedDraft):
     """A draft whose logits favour untrained padding rows.
 
-    Stands in for a padded-vocab model whose untrained rows carry high logits. The
-    dev pair cannot express this (gpt2 has zero padding), which is exactly why it
-    has to be constructed.
+    gpt2 has no padding, so this case has to be built.
     """
 
     def __call__(self, input_ids, past_key_values=None, use_cache=True, **kw):
         out = super().__call__(input_ids, past_key_values=past_key_values,
                                use_cache=use_cache, **kw)
-        out.logits[..., -1, self.config.vocab_size - 8:] = 20.0  # padding dominates
+        out.logits[..., -1, self.config.vocab_size - 8:] = 20.0  # padding has the highest logits
         return out
 
 
 @pytest.mark.needs_model
 def test_no_emitted_id_exceeds_tokenizer_vocab(gpt2) -> None:
-    """End-to-end guard against emitting an undecodable id.
+    """No emitted id may fail to decode.
 
-    Applies to any padded-vocab pair. Here the padding is simulated by masking gpt2
-    down to a floor BELOW its real vocab: everything at or above the floor must be
-    unreachable, exactly as untrained rows must be on Qwen.
+    Padding is simulated by setting the floor below gpt2's real vocab: nothing at or
+    above the floor may be emitted, like the untrained rows of Qwen.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
@@ -447,11 +423,10 @@ def test_no_emitted_id_exceeds_tokenizer_vocab(gpt2) -> None:
 
 @pytest.mark.needs_model
 def test_baseline_also_respects_the_mask(gpt2) -> None:
-    """The baseline must mask identically, or it samples a different support.
+    """The baseline must use the same mask.
 
-    If only the speculative path masked, baseline-vs-speculative comparisons would
-    be between two different distributions and the equivalence test would be
-    meaningless.
+    Otherwise baseline and speculative decoding would sample from different
+    distributions.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
@@ -467,19 +442,18 @@ def test_baseline_also_respects_the_mask(gpt2) -> None:
 
 
 # --------------------------------------------------------------------------
-# max_iterations: fixed-iteration decoding leaves no clamped iterations
+# max_iterations: no clamped iterations
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.needs_model
 @pytest.mark.parametrize("gamma", [3, 4, 6])
 def test_max_iterations_never_clamps_gamma(gpt2, gamma: int) -> None:
-    """Fixed-iteration mode: every iteration draws from the SAME distribution.
+    """Fixed-iteration mode: every iteration uses the same distribution.
 
-    This is what a distribution study needs. Under max_new_tokens the final
-    iteration is budget-clamped to a smaller gamma, and excluding those afterwards
-    conditions the sample on 'not the final iteration' -- a selection effect. Fixing
-    it at the source removes the effect rather than correcting for it.
+    Under max_new_tokens the last iteration is clamped to a smaller gamma, and dropping
+    such iterations afterwards is a selection effect. With a fixed number of iterations
+    there is nothing to drop.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids
@@ -494,7 +468,7 @@ def test_max_iterations_never_clamps_gamma(gpt2, gamma: int) -> None:
     assert all(t.this_gamma == gamma for t in r.trace), (
         f"clamped iterations present: {sorted({t.this_gamma for t in r.trace})}"
     )
-    # And the dispersion machinery must find nothing to exclude.
+    # split_clamped must find nothing to exclude.
     from specdec.dispersion import split_clamped
 
     clean, clamped = split_clamped(r.trace, gamma)
@@ -503,13 +477,11 @@ def test_max_iterations_never_clamps_gamma(gpt2, gamma: int) -> None:
 
 @pytest.mark.needs_model
 def test_max_new_tokens_still_clamps(gpt2) -> None:
-    """The contrast: token-budget mode DOES clamp, which is why max_iterations exists.
+    """With a token budget, the last iteration is clamped.
 
-    32 rather than 30 deliberately. A model drafting for itself accepts everything,
-    so it emits exactly gamma+1 = 5 tokens per iteration; 30 divides evenly and the
-    budget never lands awkwardly, so nothing clamps. 32 leaves a remainder of 2,
-    which forces the final iteration to draft a smaller gamma -- the very effect
-    being demonstrated.
+    A model drafting for itself accepts everything, so it emits gamma+1 = 5 tokens per
+    iteration. 30 divides evenly and nothing is clamped, so this uses 32, which leaves 2
+    tokens for the last iteration.
     """
     model, tok = gpt2
     ids = tok(PREFIX, return_tensors="pt").input_ids

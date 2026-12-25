@@ -1,24 +1,16 @@
 #!/usr/bin/env python
-"""Validate the transformers pin against Colab BEFORE relying on it.
+"""Checks the transformers pin on Colab before anything depends on it.
 
-Paste this whole file into a single Colab cell (or run it there). It answers one
-question: does `transformers==4.57.6` co-operate with Colab's preinstalled torch,
-and does `DynamicCache.crop()` still roll a cache back bit-identically *on CUDA*?
+Paste this file into one Colab cell. It checks that `transformers==4.57.6` works with
+the torch that Colab ships, and that `DynamicCache.crop()` still rolls a cache back
+bit-identically on CUDA.
 
-Why this exists
----------------
-`crop()` was verified on the dev machine (macOS, CPU, torch 2.9.1). That does not
-transfer. Colab ships its own torch and its own transformers, and the pin has never
-met either. If they do not co-operate, the benchmark machine effectively does not
-exist -- and the natural time to discover that is Phase 4, after all the correctness
-work is already done and the schedule has no slack left.
+`crop()` was tested on the dev machine (macOS, CPU, torch 2.9.1). Colab has a different
+torch and transformers, so that result can't be assumed there, and it is better to find
+a problem before the benchmark work starts. If the pin fails, only specdec/cache.py has
+to change for transformers 5.x, because no other module uses the cache API.
 
-The blast radius is contained to specdec/cache.py: it is the only module that
-touches the cache API, so a forced migration to transformers 5.x would be scoped
-there rather than spread through the decoder.
-
-This script is deliberately standalone -- no specdec import, no repo clone -- so it
-can run on a bare Colab runtime before anything else is set up.
+The script doesn't import specdec or need the repo, so it runs on a fresh Colab runtime.
 """
 
 # ============================ COLAB CELL START ============================
@@ -69,8 +61,8 @@ except ImportError:
     REPORT["transformers_preinstalled"] = None
     print("transformers (pre)    : not present")
 
-# The runtime image string is what actually pins reproducibility on Colab -- the
-# torch version is downstream of it. Record whatever the runtime exposes.
+# The runtime image is what makes Colab runs reproducible, and the torch version follows
+# from it. Record what the runtime shows.
 runtime_bits = {
     "COLAB_RELEASE_TAG": os.environ.get("COLAB_RELEASE_TAG"),
     "COLAB_GPU": os.environ.get("COLAB_GPU"),
@@ -82,9 +74,8 @@ print(f"COLAB_RELEASE_TAG     : {runtime_bits['COLAB_RELEASE_TAG']}")
 print(f"nvidia-smi            : {REPORT['nvidia_smi']}")
 
 # ------------------------------------------------------------------------
-# Install the pin WITHOUT touching torch. If pip tries to pull a different
-# torch, that itself is the incompatibility we are looking for -- so we watch
-# for it rather than let it happen silently.
+# Install the pin without touching torch. If pip tries to change torch, the pin isn't
+# compatible with this runtime, so check for that.
 # ------------------------------------------------------------------------
 print()
 print("=" * 72)
@@ -100,9 +91,8 @@ REPORT["pip_touched_torch"] = touched_torch
 if touched_torch:
     print("\n!! WARNING: pip moved torch. The pin is not torch-neutral on this runtime.")
 
-# transformers must be re-imported in a fresh interpreter to pick up the new
-# version; in Colab the kernel may need a restart. Do the real check in a
-# subprocess so this cell is correct either way.
+# transformers has to be imported in a new interpreter to get the new version, so the
+# real check runs in a subprocess.
 CHECK = r'''
 import json, sys, torch, transformers
 from transformers import AutoModelForCausalLM, DynamicCache
@@ -177,7 +167,7 @@ line = next((l for l in raw.splitlines() if l.startswith("SPECDEC_RESULT ")), No
 if line is None:
     print(raw[-3000:])
     print("\n" + "=" * 72)
-    print("RESULT: FAIL — the check did not complete. Output above.")
+    print("RESULT: FAIL. The check did not complete. Output above.")
     print("=" * 72)
 else:
     res = json.loads(line[len("SPECDEC_RESULT "):])
@@ -196,7 +186,7 @@ else:
         print("transformers==4.57.6 co-operates with Colab's torch; rollback is sound on CUDA.")
     else:
         print("The pin does NOT work on this runtime. Paste this whole output back.")
-        print("Blast radius is specdec/cache.py only.")
+        print("Only specdec/cache.py is affected.")
     print("=" * 72)
 
 print()

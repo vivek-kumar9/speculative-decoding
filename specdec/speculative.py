@@ -1,33 +1,28 @@
 """Speculative decoding: the core algorithm.
 
-Implements Leviathan et al. Algorithm 1 (arXiv:2211.17192, ICML 2023), which is
-the same algorithm as Chen et al.'s Algorithm 2 (arXiv:2302.01318) modulo their
-inverted notation. Here, always: **p = target, q = draft**.
+Implements Algorithm 1 of Leviathan et al. (arXiv:2211.17192, ICML 2023), which is the
+same as Algorithm 2 of Chen et al. (arXiv:2302.01318) with the notation swapped. Here
+**p = target, q = draft**.
 
 One iteration
 -------------
-1. **Draft.** Run the draft autoregressively for gamma steps, keeping each
-   ``q'(x_i | prefix, x_<i)``.
-2. **Verify in ONE pass.** Run the target once over
-   ``[last_committed_token, x_1, ..., x_gamma]``. See :func:`_verify` -- this is
-   the step the whole algorithm exists for.
-3. **Accept/reject.** Sequentially, accept ``x_i`` with probability
-   ``min(1, p'(x_i)/q'(x_i))``; on the first rejection stop and emit a correction
-   drawn from ``norm(max(0, p' - q'))``.
-4. **Bonus.** If all gamma were accepted, the (gamma+1)-th target distribution is
-   sitting there already paid for, so emit a free token from it.
+1. **Draft.** Run the draft for gamma steps and keep each ``q'(x_i | prefix, x_<i)``.
+2. **Verify.** Run the target once over ``[last_committed_token, x_1, ..., x_gamma]``.
+3. **Accept/reject.** In order, accept ``x_i`` with probability ``min(1,
+   p'(x_i)/q'(x_i))``. At the first rejection, stop and sample a correction from
+   ``norm(max(0, p' - q'))``.
+4. **Bonus.** If all gamma were accepted, sample one more token from the (gamma+1)-th
+   target distribution, which the same pass already computed.
 5. **Roll back** both KV caches to the accepted prefix.
 
-Each iteration therefore emits between 1 and gamma+1 tokens, and never zero --
-even a total rejection still emits the correction token, so the loop always makes
-progress.
+Each iteration emits between 1 and gamma+1 tokens. Even if every draft token is
+rejected, the correction token is still emitted.
 
 Why it is exact
 ---------------
-Per position, the emitted-token law is
-``min(q',p') + max(0, p'-q') = p'`` exactly (split on the sign). The residual's
-normaliser is exactly ``1-beta``, which is what makes it collapse. The tests assert
-this identity directly rather than trusting the prose.
+At each position, the probability of the emitted token is ``min(q',p') + max(0, p'-q') =
+p'``. The normaliser of the residual is exactly ``1-beta``, which is why it simplifies.
+The tests check this identity directly.
 """
 
 from __future__ import annotations
@@ -49,20 +44,19 @@ from .sampling import (
 
 @dataclass(frozen=True)
 class IterationRecord:
-    """One speculative iteration, recorded for distributional analysis.
+    """One speculative iteration, recorded for the distribution analysis.
 
-    Aggregate counters cannot support the Phase 6 analysis: a hazard profile needs
-    to know, per iteration, how far the draft got before being rejected and how far
-    it was *allowed* to get. Two ints per iteration is nothing against a forward
-    pass, but the trace is opt-in so the benchmark path carries no list growth.
+    A hazard profile needs to know, for each iteration, how far the draft got before a
+    rejection and how far it could have got. Off by default, so the benchmark doesn't
+    build a list.
     """
 
-    this_gamma: int   # the gamma actually used -- the budget can clamp it below the request
-    n_accepted: int   # accepted before the first rejection (== this_gamma on a full accept)
+    this_gamma: int  # the gamma actually used, which the budget can make smaller
+    n_accepted: int  # accepted before the first rejection (== this_gamma on a full accept)
 
     @property
     def emitted(self) -> int:
-        """Accepted, plus the one correction-or-bonus token."""
+        """Accepted tokens plus the correction or bonus token."""
         return self.n_accepted + 1
 
     @property
@@ -70,7 +64,9 @@ class IterationRecord:
         return self.n_accepted == self.this_gamma
 
     def reached(self, k: int) -> bool:
-        """Whether position k (1-indexed) was drafted AND reached without prior reject."""
+        """Whether position k (1-indexed) was drafted and reached without an earlier
+        rejection.
+        """
         return self.this_gamma >= k and self.n_accepted >= k - 1
 
     def accepted_at(self, k: int) -> bool:
@@ -80,29 +76,21 @@ class IterationRecord:
 
 @dataclass
 class SpecStats:
-    """Per-run acceptance bookkeeping.
+    """Acceptance counts for one run.
 
-    Two different ratios live here, and conflating them corrupts the theory
-    comparison. Keeping both, named apart, is deliberate.
+    ``acceptance_rate`` (the paper's alpha) is accepted over **evaluated**. Leviathan
+    Def. 3.1 defines beta as "the probability of accepting x_t ~ q(x_t|x<t)", with
+    ``alpha = E(beta)``, so only positions that went through the acceptance test count.
+    The loop stops at the first rejection, so an iteration evaluates ``n_accepted``
+    positions plus the rejected one.
 
-    ``acceptance_rate`` (the paper's alpha) is accepted over **evaluated**.
-    Leviathan Def. 3.1 defines beta as "the probability of accepting
-    x_t ~ q(x_t|x<t)" -- a *per-position conditional* probability, with
-    ``alpha = E(beta)``. Only positions actually put through the acceptance test
-    belong in that estimate. Since the loop breaks at the first rejection, an
-    iteration evaluates ``n_accepted`` positions plus the one that got rejected,
-    and no more.
+    ``draft_efficiency`` is accepted over **proposed**, where proposed is all gamma
+    tokens the draft generated. Each of them cost a forward pass, so this measures how
+    much draft work was useful. It falls as gamma grows, which is why the speedup curve
+    comes back down.
 
-    ``draft_efficiency`` is accepted over **proposed**, where proposed counts all
-    gamma tokens the draft generated. Every one of them cost a forward pass, so
-    this is the right measure of how much draft compute was wasted -- and it is
-    the quantity that falls as gamma grows and makes the speedup curve hump over.
-
-    They coincide at gamma=1 and diverge increasingly with gamma, because the
-    tokens drafted after a rejection are never tested. Feeding draft_efficiency
-    into Eq. 1 would bias alpha low, understate the predicted speedup, and invite
-    an invented explanation ("kernel overhead") for a gap that is really an
-    estimator bug.
+    The two are equal at gamma=1 and move apart as gamma grows. Using draft_efficiency
+    in Eq. 1 would make alpha too low and the predicted speedup too small.
     """
 
     iterations: int = 0
@@ -118,17 +106,17 @@ class SpecStats:
 
     @property
     def acceptance_rate(self) -> float:
-        """The paper's alpha: accepted / evaluated. This is what Eq. 1 takes."""
+        """The paper's alpha: accepted / evaluated. Use this in Eq. 1."""
         return self.accepted / self.evaluated if self.evaluated else float("nan")
 
     @property
     def draft_efficiency(self) -> float:
-        """accepted / proposed: the fraction of draft compute that was not wasted."""
+        """accepted / proposed: the share of draft work that was used."""
         return self.accepted / self.proposed if self.proposed else float("nan")
 
     @property
     def mean_accepted_length(self) -> float:
-        """E[tokens per iteration]. Compare against theory Eq. (1)."""
+        """Tokens per iteration. Compare with Eq. (1)."""
         n = len(self.accepted_lengths)
         return sum(self.accepted_lengths) / n if n else float("nan")
 
@@ -166,17 +154,15 @@ def generate_speculative(
     generator: torch.Generator | None = None,
     eos_token_id: int | None = None,
 ) -> DecodeResult:
-    """Speculative decoding. Emits exactly the target model's distribution.
+    """Speculative decoding. The output follows the target model's distribution exactly.
 
     Args:
         draft_model: the cheap proposal model (q).
-        target_model: the model whose distribution we must reproduce (p).
-        input_ids: ``(1, L)``. Batch > 1 arrives with the batch ablation; the
-            ragged-acceptance handling it needs is a separate design problem and
-            faking it here would produce a decoder that is subtly wrong at B>1.
-        config: decoding parameters. ``strict`` enables the cache invariant.
+        target_model: the model whose distribution has to be reproduced (p).
+        input_ids: ``(1, L)``. For batches, use :mod:`specdec.speculative_batched`.
+        config: decoding parameters. ``strict`` turns on the cache length check.
         gamma: draft length per iteration.
-        generator: explicit RNG stream.
+        generator: RNG stream.
         eos_token_id: stop once emitted.
     """
     if gamma < 1:
@@ -196,9 +182,8 @@ def generate_speculative(
     draft_cache = KVCache.empty(name="draft", strict=config.strict)
     target_cache = KVCache.empty(name="target", strict=config.strict)
 
-    # Prime both on prompt[:-1], establishing cache_len == seq_len - 1 before the
-    # first iteration. Same shape as the baseline, deliberately: one invariant,
-    # two decoders.
+    # Prime both on prompt[:-1], so cache_len == seq_len - 1 before the first iteration,
+    # as in the baseline.
     if prompt_len > 1:
         draft_model(input_ids=seq[:, :-1], past_key_values=draft_cache.cache, use_cache=True)
         target_model(input_ids=seq[:, :-1], past_key_values=target_cache.cache, use_cache=True)
@@ -206,8 +191,7 @@ def generate_speculative(
         stats.target_forward_passes += 1
 
     def transform(logits: torch.Tensor) -> torch.Tensor:
-        # The identical transform for both models. Not a helper for brevity --
-        # it is the thing that must not diverge between draft and target.
+        # The same transform for both models.
         return apply_sampling_transform(
             logits,
             temperature=config.temperature,
@@ -216,9 +200,9 @@ def generate_speculative(
             mask_id_floor=config.mask_id_floor,
         )
 
-    # How far behind the committed prefix the draft cache must be, right now. The
-    # decoder derives this from what it did last iteration and asserts equality --
-    # it is a declaration, not a tolerance. After priming, both caches are exact.
+    # How far the draft cache must be behind the committed prefix right now. Worked out
+    # from the last iteration and checked for equality. After priming, both caches are
+    # exact.
     draft_lag = 0
 
     def _keep_going() -> bool:
@@ -228,26 +212,22 @@ def generate_speculative(
 
     while _keep_going():
         seq_len = seq.shape[1]
-        # The target is always exact. The draft's expected lag is declared below,
-        # at the point where the decoder decides it.
+        # The target is always exact. The draft's expected lag is set below.
         target_cache.check(seq_len, expect_lag=0)
         draft_cache.check(seq_len, expect_lag=draft_lag)
 
         if config.max_iterations is not None:
-            # Fixed-iteration mode. There is no token budget to run out of, so gamma
-            # is never clamped and every iteration draws from the SAME distribution.
-            # This is what a distribution study needs: the alternative -- clamping
-            # and then excluding the clamped iterations -- conditions the sample on
-            # "not the final iteration", which is a selection effect, and it breaks
-            # the estimating-equation identity that holds only at constant gamma.
+            # Fixed-iteration mode. There is no token budget, so gamma is never clamped
+            # and every iteration uses the same distribution. Distribution studies need
+            # this. Dropping clamped iterations afterwards is a selection effect, and
+            # the estimating-equation identity only holds at constant gamma.
             budget = None
             this_gamma = gamma
         else:
-            # Never draft further than the caller could use. An iteration emits up
-            # to this_gamma + 1 tokens (accepted, plus the correction-or-bonus), so
-            # drafting `budget` tokens can overshoot by one on the final iteration --
-            # drafting `budget - 1` cannot. The max(1, .) keeps gamma >= 1 when a
-            # single token is left; that case is handled by truncation at commit.
+            # Don't draft more than can be used. An iteration emits up to this_gamma + 1
+            # tokens, so drafting `budget` tokens could overshoot by one, and `budget -
+            # 1` can't. max(1, .) keeps gamma >= 1 when one token is left, and the
+            # commit step truncates.
             budget = config.max_new_tokens - stats.emitted
             this_gamma = min(gamma, max(1, budget - 1))
 
@@ -255,10 +235,9 @@ def generate_speculative(
         draft_tokens: list[torch.Tensor] = []
         q_probs: list[torch.Tensor] = []
 
-        # Feed everything the draft has not seen, ending at the last committed
-        # token. Normally that is 1 token; it is 2 when the draft is catching up
-        # after a full-accept iteration. Either way it is ONE forward pass, so the
-        # catch-up is free -- which is why the draft is allowed to lag at all.
+        # Feed everything the draft hasn't seen, up to the last committed token. That is
+        # normally 1 token, or 2 when the draft is catching up after a full accept.
+        # Either way it is one forward pass, so letting the draft lag costs nothing.
         pending = seq[:, draft_cache.length :]
         for i in range(this_gamma):
             out = draft_model(
@@ -273,19 +252,15 @@ def generate_speculative(
             q_probs.append(q)
 
         # ---------------- 2. Verify in one pass ----------------
-        # THE POINT OF THE ALGORITHM. Feed [last_committed, x_1..x_gamma] to the
-        # target once. Causal masking means position i attends only to positions
-        # <= i, so the logits at position i are exactly what the target would have
-        # produced from the prefix up to i -- no more, no less. One forward pass
-        # therefore yields all gamma+1 distributions:
+        # Feed [last_committed, x_1..x_gamma] to the target once. With causal masking,
+        # position i only sees positions <= i, so its logits are what the target would
+        # give for the prefix up to i. One pass gives all gamma+1 distributions:
         #     logits[:, 0] = p'(. | prefix)
         #     logits[:, 1] = p'(. | prefix, x_1)
         #     ...
         #     logits[:, gamma] = p'(. | prefix, x_1..x_gamma)
-        # At batch 1 this costs about the same as the single-token pass vanilla
-        # decoding would have made anyway, because it is memory-bandwidth bound
-        # and gamma extra tokens barely move the bandwidth bill. Verification is
-        # nearly free; everything the draft gets right is profit.
+        # At batch 1 this costs about the same as the single-token pass of normal
+        # decoding, because the time goes into reading the weights.
         verify_input = torch.cat([seq[:, -1:], torch.stack(draft_tokens, dim=1)], dim=1)
         target_out = target_model(
             input_ids=verify_input,
@@ -302,8 +277,8 @@ def generate_speculative(
             q_i = q_probs[i]
             token = draft_tokens[i]
 
-            # r < min(1, p'(x)/q'(x)). Computed via the same pure function the
-            # analytic tests verify, rather than re-derived inline here.
+            # r < min(1, p'(x)/q'(x)), using the same function that the analytic tests
+            # check.
             accept_p = acceptance_prob(p_i, q_i).gather(-1, token.unsqueeze(-1)).squeeze(-1)
             r = torch.rand(accept_p.shape, generator=generator, device=accept_p.device)
             if bool((r < accept_p).item()):
@@ -311,27 +286,24 @@ def generate_speculative(
             else:
                 break
 
-        # All this_gamma tokens were generated and cost draft forward passes, so
-        # all of them count as proposed. But only the accepted ones plus (if there
-        # was one) the single rejected one were actually put through the acceptance
-        # test -- the loop breaks at the first rejection, so anything after it was
-        # never tested and must not sit in alpha's denominator. See SpecStats.
+        # All this_gamma tokens cost draft forward passes, so all count as proposed.
+        # Only the accepted ones and the one that was rejected were tested, so only
+        # those count for alpha. See SpecStats.
         rejected_here = 1 if n_accepted < this_gamma else 0
         if config.trace:
             stats.trace.append(IterationRecord(this_gamma=this_gamma, n_accepted=n_accepted))
         stats.proposed += this_gamma
         stats.accepted += n_accepted
         stats.rejections += rejected_here
-        # Exactly the positions that faced the acceptance test: the accepted ones,
-        # plus at most one rejection (the loop breaks there). Hence the invariant
-        # evaluated == accepted + rejections, which the tests assert directly.
+        # Positions that went through the acceptance test: the accepted ones plus at
+        # most one rejection. So evaluated == accepted + rejections, which the tests
+        # check.
         stats.evaluated += n_accepted + rejected_here
 
         # ---------------- 4. Correction or bonus ----------------
-        # Leviathan Algorithm 1 unifies these: take p'_{n+1}, replace it with the
-        # residual iff n < gamma, then sample one token from whatever it now is.
-        # The correction token and the bonus token are the same line of code --
-        # which is why there is no branch here beyond choosing the distribution.
+        # As in Leviathan Algorithm 1: take p'_{n+1}, replace it with the residual if n
+        # < gamma, then sample one token. The correction and the bonus token both come
+        # from here.
         final_probs = transform(target_logits[:, n_accepted, :])
         if n_accepted < this_gamma:
             final_probs = residual_probs(final_probs, q_probs[n_accepted])
@@ -340,11 +312,10 @@ def generate_speculative(
         # ---------------- Commit ----------------
         committed = draft_tokens[:n_accepted] + [extra]
 
-        # Truncate to the caller's budget. Only reachable when a single token was
-        # left (this_gamma was floored at 1, so the iteration could still produce
-        # two). Dropping the surplus is sound: the emitted tokens remain a prefix
-        # of a correctly-sampled sequence, which is exactly what max_new_tokens
-        # asks for. Never applies in fixed-iteration mode -- there is no budget.
+        # Truncate to the budget. Only happens when a single token was left, since
+        # this_gamma was kept at 1 and the iteration could still emit two. The remaining
+        # tokens are still a prefix of a correctly sampled sequence. Never applies in
+        # fixed-iteration mode.
         if budget is not None and len(committed) > budget:
             committed = committed[:budget]
 
@@ -355,44 +326,38 @@ def generate_speculative(
         stats.emitted += len(committed)
         stats.accepted_lengths.append(len(committed))
 
-        # Shadow-check recording. target_logits[:, k] is the distribution the target
-        # produced (from its incremental, rolled-back cache) for the token committed
-        # at position k of this iteration. Rows 0..len(committed)-1 line up one-to-one
-        # with the committed tokens. A fresh full-sequence pass recomputes these from
-        # the clean prefix; if the cache was ever contaminated, they diverge. Raw
-        # logits, not transformed -- the fresh pass produces raw logits too.
+        # Recording for the shadow check. target_logits[:, k] is the distribution the
+        # target gave, from its rolled-back cache, for the token committed at position k
+        # of this iteration, so rows 0..len(committed)-1 match the committed tokens.
+        # These are raw logits, because the fresh pass gives raw logits too.
         if config.record_logits:
             recorded_logits.append(target_logits[0, : len(committed), :].detach().clone())
 
         # ---------------- 5. Roll back ----------------
-        # Both caches ran ahead over tokens that may not have survived. Crop to the
-        # committed prefix minus one, restoring the invariant.
+        # Both caches ran ahead over tokens that may have been rejected. Crop to the
+        # committed prefix minus one.
         keep = seq.shape[1] - 1
         target_cache.crop(keep)
-        # The draft is at most at keep, and exactly one short after a full accept,
-        # because it never processed its own final proposal.
+        # The draft is at most at keep, and one short after a full accept, because it
+        # never processed its own last proposal.
         draft_cache.crop_to_at_most(keep)
 
-        # Declare next iteration's expected draft lag from what just happened.
+        # Set the draft's expected lag for the next iteration.
         #
-        # After drafting, the draft cache holds (seq_len + this_gamma - 1): it ran
-        # forward over its own proposals except the last, whose logits nobody
-        # reads. If any token was rejected we crop it down to the committed prefix,
-        # so the lag is 0. If every token was accepted, the committed prefix
-        # reaches one position PAST the draft cache, so no crop happens and the
-        # lag is exactly 1 -- the draft re-syncs on its next forward by feeding two
-        # tokens instead of one, which is still a single pass and therefore free.
+        # After drafting, the draft cache holds (seq_len + this_gamma - 1), because it
+        # processed all its proposals except the last. After a rejection it is cropped
+        # to the committed prefix, so the lag is 0. After a full accept, the committed
+        # prefix is one position past the draft cache, so nothing is cropped and the lag
+        # is 1. The draft then catches up by feeding two tokens in its next pass.
         #
-        # Truncation to the token budget shortens the committed prefix, which
-        # closes the gap again, so a truncated iteration leaves no lag.
+        # Truncating to the token budget shortens the committed prefix, so a truncated
+        # iteration leaves no lag.
         truncated = len(committed) < n_accepted + 1
         draft_lag = 1 if (n_accepted == this_gamma and not truncated) else 0
 
         # ---------------- EOS ----------------
-        # Checked over the committed tokens only. A draft token after an EOS is
-        # discarded rather than emitted: the target never actually sanctioned the
-        # continuation past EOS, so keeping it would put tokens in the output that
-        # the target's distribution does not support.
+        # Only committed tokens are checked. Anything after an EOS is dropped, because
+        # the target's distribution doesn't cover text past EOS.
         if eos_token_id is not None:
             flat = new_tokens[0].tolist()
             if eos_token_id in flat:

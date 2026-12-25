@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "specdec"
 version = "0.1.0"
-description = "Speculative decoding for LLM inference acceleration: a from-scratch, measured implementation."
+description = "Speculative decoding for LLM inference acceleration: a from-scratch implementation."
 requires-python = ">=3.12"
 
 [tool.setuptools]
@@ -13,12 +13,11 @@ packages = ["specdec"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# -ra surfaces the reason for every xfail/skip, so a negative control that
-# silently stopped running is visible rather than quietly absent.
+# -ra prints the reason for every xfail and skip.
 addopts = "-ra --strict-markers"
 markers = [
     "needs_model: requires downloaded model weights (excluded by `make test-fast`)",
-    "generation_volume: cost dominated by many autoregressive generations; belongs on the GPU/Colab measurement tier, not the Mac correctness gate (split by NEED, not runtime)",
+    "generation_volume: generates a lot of text; run on Colab with `make test-colab`",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",

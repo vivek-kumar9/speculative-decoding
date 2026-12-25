@@ -1,34 +1,23 @@
-"""Leviathan Eq. 1 / Thm 3.8, and an honest test of the geometric structure.
+"""Tests for Leviathan Eq. 1 / Thm 3.8 and the geometric structure behind them.
 
-The point of this file
-----------------------
-Agreement with Eq. 1 at ``gamma = 1`` is NOT evidence about the algorithm. There
-the formula degenerates to ``1 + alpha``, which also falls out of two-outcome
-arithmetic: ``E = 2*alpha + 1*(1 - alpha) = 1 + alpha``. Reproducing it confirms
-that emitted tokens are being counted correctly and nothing more.
+At ``gamma = 1`` Eq. 1 is ``1 + alpha``, which also follows from simple arithmetic: ``E
+= 2*alpha + 1*(1 - alpha) = 1 + alpha``. A match there only shows that emitted tokens
+are counted correctly.
 
-The geometric structure -- a capped geometric variable with success probability
-``1 - alpha`` and cap ``gamma + 1`` -- is only a real claim at ``gamma >= 2``, and
-is properly exercised at ``gamma in {3, 4}`` where
-``E = 1 + alpha + alpha^2 + alpha^3``. Those cases are what the Monte Carlo test
-below targets; gamma=1 is included only as a degenerate control, explicitly labelled
-as such.
+The capped geometric form (success probability ``1 - alpha``, cap ``gamma + 1``) can
+only be tested at ``gamma >= 2``. The Monte Carlo test below uses gamma >= 3, where ``E
+= 1 + alpha + alpha^2 + alpha^3 + ...``.
 
 Why synthetic distributions
 ---------------------------
-Eq. 1 assumes per-position acceptance is i.i.d. Real prefixes violate that badly --
-acceptance is autocorrelated, because a stretch of predictable text is predictable
-for several tokens running. Measuring alpha off a language model and comparing to
-Eq. 1 therefore tests the i.i.d. assumption *and* the implementation at once, and a
-mismatch would not say which failed.
+Eq. 1 assumes that acceptance is i.i.d. across positions. Real text breaks this, because
+easy stretches stay easy for several tokens. A comparison on a language model would test
+the assumption and the implementation together, and a mismatch wouldn't show which one
+failed.
 
-So the structural test synthesises the i.i.d. condition exactly: a p'/q' pair whose
-overlap is a known alpha, resampled independently per position. Under those
-conditions Eq. 1 should hold to Monte Carlo error, and any deviation is the
-implementation's fault -- which is what makes it a test.
-
-The real-model comparison is a separate, weaker question and belongs in the
-benchmark, where deviation from Eq. 1 is a finding to explain rather than a failure.
+So the structural test builds the i.i.d. case: a p'/q' pair whose overlap is a known
+alpha, resampled for every position. Eq. 1 should then hold up to Monte Carlo error, and
+any deviation is a bug. The comparison on real models belongs in the benchmark.
 """
 
 from __future__ import annotations
@@ -50,7 +39,7 @@ VOCAB = 100
 
 
 # --------------------------------------------------------------------------
-# The closed forms themselves
+# The closed forms
 # --------------------------------------------------------------------------
 
 
@@ -63,13 +52,13 @@ def test_expected_tokens_equals_geometric_sum(gamma: int) -> None:
 
 
 def test_expected_tokens_at_alpha_one_is_the_cap() -> None:
-    """alpha=1 makes the closed form 0/0; the honest limit is gamma+1."""
+    """alpha=1 makes the closed form 0/0. The limit is gamma+1."""
     for gamma in (1, 4, 10):
         assert expected_tokens_per_iteration(1.0, gamma) == gamma + 1
 
 
 def test_expected_tokens_at_alpha_zero_is_one() -> None:
-    """Every draft rejected still emits the correction token -- never zero."""
+    """If every draft token is rejected, the correction token is still emitted."""
     for gamma in (1, 4, 10):
         assert expected_tokens_per_iteration(0.0, gamma) == 1.0
 
@@ -82,24 +71,22 @@ def test_speedup_matches_paper_theorem() -> None:
 
 
 def test_free_draft_speedup_is_expected_tokens() -> None:
-    """At c=0 the draft is free, so speedup is exactly tokens per iteration."""
+    """At c=0 the draft is free, so speedup equals tokens per iteration."""
     assert speedup(0.8, 5, 0.0) == pytest.approx(expected_tokens_per_iteration(0.8, 5))
 
 
 def test_improvement_requires_alpha_above_c() -> None:
-    """Cor. 3.9. If the draft costs more than it is trusted, no gamma helps."""
+    """Cor. 3.9: if the draft costs more than its acceptance rate, no gamma helps."""
     assert improvement_possible(alpha=0.7, c=0.05)
     assert not improvement_possible(alpha=0.05, c=0.7)
-    # And the arithmetic agrees: no gamma beats 1.0x when alpha < c.
+    # No gamma beats 1.0x when alpha < c.
     assert max(speedup(0.05, g, 0.7) for g in range(1, 20)) < 1.0
 
 
 def test_optimal_gamma_rises_with_alpha_and_falls_with_c() -> None:
-    """A better draft justifies drafting further; a costlier one justifies less.
+    """A better draft makes a larger gamma worthwhile, and a costlier one a smaller gamma.
 
-    This is the alpha-versus-c tradeoff in its purest form: gamma should follow
-    alpha up and c down. Checked as a monotone trend rather than pinned values, so
-    it states the mechanism rather than memorising the table.
+    Checked as a trend and not with fixed values.
     """
     gammas = [optimal_gamma(a, c=0.05) for a in (0.3, 0.5, 0.7, 0.9)]
     assert gammas == sorted(gammas), f"optimal gamma should rise with alpha: {gammas}"
@@ -111,10 +98,9 @@ def test_optimal_gamma_rises_with_alpha_and_falls_with_c() -> None:
 
 
 def test_paper_table_1_spot_check() -> None:
-    """Leviathan Table 1 lists speeds at c=0. Two rows, independently recomputed.
+    """Leviathan Table 1 lists speeds at c=0. Two rows, recomputed.
 
-    Guards against a plausible-looking algebra slip that the trend tests would not
-    catch, using numbers published in the paper rather than our own.
+    Uses published numbers, to catch algebra mistakes that the trend tests would miss.
     """
     # alpha=0.8, gamma=2 -> 2.44X ; alpha=0.9, gamma=10 -> 6.86X
     assert speedup(0.8, 2, 0.0) == pytest.approx(2.44, abs=0.01)
@@ -122,16 +108,16 @@ def test_paper_table_1_spot_check() -> None:
 
 
 # --------------------------------------------------------------------------
-# The structural test: does OUR accept/reject rule produce Eq. 1's distribution?
+# Does the accept/reject code give Eq. 1's distribution?
 # --------------------------------------------------------------------------
 
 
 def _pair_with_overlap(alpha: float) -> tuple[torch.Tensor, torch.Tensor]:
     """Build p', q' whose overlap ``sum_x min(p', q')`` is exactly ``alpha``.
 
-    Three blocks: a shared block carrying mass alpha in both, and two disjoint
-    blocks each carrying 1-alpha. Then min(p',q') is p' on the shared block and 0
-    elsewhere, so beta = alpha exactly -- no estimation, no noise in the target.
+    Three blocks: a shared one with mass alpha in both, and two separate ones with
+    1-alpha each. min(p',q') is p' on the shared block and 0 elsewhere, so beta = alpha
+    exactly.
     """
     p = torch.zeros(VOCAB)
     q = torch.zeros(VOCAB)
@@ -146,16 +132,16 @@ def _pair_with_overlap(alpha: float) -> tuple[torch.Tensor, torch.Tensor]:
 def _simulate_accepted_tokens(
     alpha: float, gamma: int, n_iters: int, seed: int
 ) -> torch.Tensor:
-    """Run the REAL accept/reject rule under genuinely i.i.d. acceptance.
+    """Run the real accept/reject rule with i.i.d. acceptance.
 
-    Returns tokens emitted per iteration (accepted + the one correction-or-bonus).
-    Vectorised across iterations; each position draws its own independent proposal
-    and uniform, which is exactly the i.i.d. condition Eq. 1 assumes.
+    Returns tokens emitted per iteration (accepted plus the correction or bonus). Runs
+    all iterations at once. Each position draws its own proposal and uniform, as Eq. 1
+    assumes.
     """
     g = torch.Generator().manual_seed(seed)
     p, q = _pair_with_overlap(alpha)
 
-    # accept_p[x] = min(1, p'(x)/q'(x)) -- the implementation's own function.
+    # accept_p[x] = min(1, p'(x)/q'(x)), from the implementation.
     accept_lookup = acceptance_prob(p, q)
 
     accepted = torch.zeros(n_iters, dtype=torch.long)
@@ -166,8 +152,7 @@ def _simulate_accepted_tokens(
         drawn = sample_from_probs(q.expand(n_iters, VOCAB), generator=g)
         r = torch.rand(n_iters, generator=g)
         accept = r < accept_lookup[drawn]
-        # Once an iteration rejects it stops accepting: the rule breaks at the
-        # first rejection rather than skipping past it.
+        # An iteration stops accepting at its first rejection.
         accepted += (accept & still_running).long()
         still_running = still_running & accept
 
@@ -177,11 +162,10 @@ def _simulate_accepted_tokens(
 @pytest.mark.parametrize("alpha", [0.5, 0.7, 0.9])
 @pytest.mark.parametrize("gamma", [3, 4, 6])
 def test_geometric_structure_matches_eq1(alpha: float, gamma: int) -> None:
-    """THE structural test. gamma >= 3, where Eq. 1 is a real prediction.
+    """gamma >= 3, where Eq. 1 is a real prediction.
 
-    At these gammas ``E = 1 + a + a^2 + ... + a^gamma`` is a genuine claim about
-    the capped-geometric structure of the accept/reject rule -- unlike gamma=1,
-    where the formula collapses to 1+a and any correct token count reproduces it.
+    There ``E = 1 + a + a^2 + ... + a^gamma`` depends on the capped geometric structure.
+    At gamma=1 it is just 1+a, which any correct token count gives.
     """
     n = 40_000
     tokens = _simulate_accepted_tokens(alpha, gamma, n, seed=hash((alpha, gamma)) % 2**31)
@@ -189,8 +173,7 @@ def test_geometric_structure_matches_eq1(alpha: float, gamma: int) -> None:
     measured = tokens.float().mean().item()
     predicted = expected_tokens_per_iteration(alpha, gamma)
 
-    # Compare against Monte Carlo error, not an arbitrary tolerance: 4 standard
-    # errors is a ~1-in-16000 false-failure rate per case.
+    # The limit is 4 standard errors, which fails by chance ~1 in 16000 times per case.
     se = tokens.float().std().item() / math.sqrt(n)
     tol = 4 * se
 
@@ -201,11 +184,11 @@ def test_geometric_structure_matches_eq1(alpha: float, gamma: int) -> None:
 
 
 # --------------------------------------------------------------------------
-# The accepted-length DISTRIBUTION, not just its mean
+# The accepted-length distribution
 # --------------------------------------------------------------------------
 #
-# Eq. 1 is only the mean of a truncated geometric. A mean can agree while the
-# distribution is the wrong shape, so Phase 6 compares the full histogram.
+# Eq. 1 is only the mean of a truncated geometric. The mean can match while the shape is
+# wrong, so the full histogram is compared too.
 
 
 @pytest.mark.parametrize("gamma", [1, 3, 4, 6])
@@ -222,7 +205,7 @@ def test_accepted_length_pmf_is_a_distribution(alpha: float, gamma: int) -> None
 @pytest.mark.parametrize("gamma", [1, 3, 4, 6])
 @pytest.mark.parametrize("alpha", [0.3, 0.5, 0.7, 0.9])
 def test_pmf_mean_reproduces_eq1(alpha: float, gamma: int) -> None:
-    """The pmf's mean must BE Eq. 1 -- otherwise they describe different models."""
+    """The pmf's mean must equal Eq. 1."""
     from specdec.theory import accepted_length_dispersion
 
     mean, _ = accepted_length_dispersion(alpha, gamma)
@@ -232,12 +215,10 @@ def test_pmf_mean_reproduces_eq1(alpha: float, gamma: int) -> None:
 @pytest.mark.parametrize("gamma", [3, 4, 6])
 @pytest.mark.parametrize("alpha", [0.5, 0.7, 0.9])
 def test_simulated_histogram_matches_predicted_pmf(alpha: float, gamma: int) -> None:
-    """Under genuine i.i.d. acceptance, the measured histogram IS the pmf.
+    """With i.i.d. acceptance, the measured histogram must match the pmf.
 
-    This is the Phase 6 comparison, run under conditions where it must hold. On
-    real text it will not, and the shape of the disagreement (over-dispersion) is
-    the finding -- but the machinery has to be right first, or a real-model
-    mismatch could not be attributed to the assumption rather than to a bug here.
+    On real text it won't, because acceptance is over-dispersed there. If it holds here,
+    a mismatch on a real model isn't caused by a bug in this code.
     """
     from specdec.theory import accepted_length_pmf
 
@@ -257,11 +238,10 @@ def test_simulated_histogram_matches_predicted_pmf(alpha: float, gamma: int) -> 
 
 @pytest.mark.parametrize("gamma", [3, 6])
 def test_variance_is_available_for_the_overdispersion_argument(gamma: int) -> None:
-    """Variance under i.i.d. is what over-dispersion is measured against.
+    """The variance under i.i.d., which over-dispersion is measured against.
 
-    Autocorrelated acceptance should show a measured variance ABOVE this at a
-    matching mean. Under synthetic i.i.d. it must match, which is what makes the
-    real-model excess interpretable.
+    Autocorrelated acceptance should give a higher variance at the same mean. With
+    synthetic i.i.d. data it must match.
     """
     from specdec.theory import accepted_length_dispersion
 
@@ -270,16 +250,14 @@ def test_variance_is_available_for_the_overdispersion_argument(gamma: int) -> No
     _, var_pred = accepted_length_dispersion(alpha, gamma)
     tokens = _simulate_accepted_tokens(alpha, gamma, n, seed=13)
     var_meas = tokens.float().var(unbiased=True).item()
-    # Variance-of-variance is heavier-tailed than the mean's, so allow 8%.
+    # The variance estimate is noisier than the mean, so allow 8%.
     assert var_meas == pytest.approx(var_pred, rel=0.08)
 
 
 def test_empirical_acceptance_rate_matches_construction() -> None:
-    """The synthetic pair really does have the alpha we claim.
+    """The synthetic pair really has the alpha it should have.
 
-    Without this the structural test could pass by comparing two consistent
-    mistakes -- a construction that silently produced the wrong alpha against a
-    formula evaluated at that same wrong alpha.
+    Otherwise the structural test could pass with the same wrong alpha on both sides.
     """
     for alpha in (0.5, 0.7, 0.9):
         p, q = _pair_with_overlap(alpha)
@@ -288,14 +266,11 @@ def test_empirical_acceptance_rate_matches_construction() -> None:
 
 @pytest.mark.parametrize("alpha", [0.5, 0.9])
 def test_gamma_one_is_a_degenerate_control_not_evidence(alpha: float) -> None:
-    """gamma=1 reproduces 1+alpha -- deliberately labelled as NOT evidence.
+    """gamma=1 gives 1+alpha, which is not evidence for Eq. 1.
 
-    Kept because it would catch a gross token-accounting error, and documented so
-    nobody later cites it as confirmation of Eq. 1. The formula and plain
-    two-outcome arithmetic agree here by construction:
+    Kept because it would catch a token-counting error. The formula and simple
+    arithmetic agree here by construction:
         E = 2*alpha + 1*(1-alpha) = 1 + alpha
-    so this cannot distinguish a correct implementation from any other that counts
-    emitted tokens correctly.
     """
     n = 40_000
     tokens = _simulate_accepted_tokens(alpha, 1, n, seed=7)
@@ -307,7 +282,7 @@ def test_gamma_one_is_a_degenerate_control_not_evidence(alpha: float) -> None:
 
 
 # --------------------------------------------------------------------------
-# The estimating-equation identity: why the mean test carries one bit
+# Matching means only compares p_hat_gamma with alpha^gamma
 # --------------------------------------------------------------------------
 
 
@@ -316,31 +291,29 @@ def test_gamma_one_is_a_degenerate_control_not_evidence(alpha: float) -> None:
 def test_mle_identity_makes_mean_comparison_equivalent_to_full_accept_rate(
     alpha: float, gamma: int
 ) -> None:
-    """Sample mean == model mean  <=>  p_hat_gamma == alpha^gamma. Exactly.
+    """Sample mean == model mean  <=>  p_hat_gamma == alpha^gamma.
 
-    Pins the algebra that makes the mean test one-dimensional, so nobody later
-    reports mean agreement as though it validated the distribution's shape.
+    So matching means doesn't show that the distribution has the right shape.
     """
-    # If the full-accept rate is exactly alpha^gamma, the estimating equation must
-    # reproduce the model mean identically -- not approximately.
+    # If the full-accept rate is exactly alpha^gamma, the estimating equation must give
+    # the model mean exactly.
     p_gamma = alpha**gamma
     abar_sample = alpha * (1 - p_gamma) / (1 - alpha)
     abar_model = sum(alpha**j for j in range(1, gamma + 1))
     assert abar_sample == pytest.approx(abar_model, rel=1e-12)
 
-    # And Eq. 1 is that plus the always-emitted correction/bonus token.
+    # Eq. 1 is that plus the correction or bonus token.
     assert expected_tokens_per_iteration(alpha, gamma) == pytest.approx(
         abar_model + 1, rel=1e-12
     )
 
 
 def test_dev_pair_mean_agreement_concealed_excess_full_accepts() -> None:
-    """The committed false negative, pinned as a regression.
+    """Regression test for an effect that was missed at first.
 
-    These are the real measured numbers whose *means* looked fine (obs 2.5793 vs
-    geom 2.6101). Backing p_hat out of them shows +7.7% and +17.6% excess
-    full-accepts -- over-dispersion that the mean comparison could not surface,
-    because the mean only ever carried that one quantity.
+    These are real measured numbers whose means looked fine (obs 2.5793 vs geom 2.6101).
+    Working out p_hat from them gives +7.7% and +17.6% more full accepts than the model
+    predicts, which is over-dispersion.
     """
     for gamma, alpha_hat, mean_emitted, want_excess in (
         (4, 0.6677, 2.5793, 0.077),

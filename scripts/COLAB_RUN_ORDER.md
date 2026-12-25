@@ -1,70 +1,54 @@
-# Colab run order — four cells, each a hard gate for the next
+# Colab run order
 
-Run these in sequence on a **T4 GPU** runtime. Each is a precondition for the next:
-if an earlier gate fails, everything downstream is void, so **do not proceed past a
-failure**. Each prints `COLAB_RELEASE_TAG` and a full provenance block, and writes a
-JSON under `results/`. Paste back the four results separately — four clean answers,
-not one tangle.
+Run these four cells in order on a **T4 GPU** runtime. Each one depends on the ones before it, so stop
+if a cell fails. They are separate so that it is clear which check failed. Each prints
+`COLAB_RELEASE_TAG` and the environment details.
 
-**First, once per session:** run the two-cell bootstrap in `scripts/colab_bootstrap.py`
-(install pinned `transformers==4.57.6`, **restart the runtime**, assert the version
-before any model loads). Then:
+**Once per session:** run the two bootstrap cells in `scripts/colab_bootstrap.py`. They install
+`transformers==4.57.6`, restart the runtime and check the version before any model loads.
 
----
-
-### Cell A — shadow check on real Qwen fp16 (single-row AND per-row batched)
+### Cell A: shadow check on Qwen fp16 (single-row and batched)
 ```python
 !cd /content/specdec && python scripts/colab_run_all.py --stage shadow
 ```
-Gate: live-τ calibration + GQA rollback + the ragged-acceptance batched decoder's
-per-row cleanliness and fault localisation, all on real Qwen fp16. **If this fails,
-the cache is wrong and every timing/α number below is meaningless.** Writes
+Measures τ and checks cache rollback for grouped-query attention, for the single-row and the batched
+decoder. If this fails, the cache is wrong and the timing and α numbers below mean nothing. Writes
 `results/shadow_check_qwen_colab.json`.
 
-### Cell B — chat-template common-mode ablation
+### Cell B: chat-template ablation
 ```python
 !cd /content/specdec && python -c "import sys; sys.path.insert(0,'.'); \
 from specdec.models import load_pair; from benchmarks.run_bench import ablation_chat_template_common_mode; \
 import json; p=load_pair('bench-t4'); \
 print(json.dumps(ablation_chat_template_common_mode(p, p.device), indent=2))"
 ```
-Gate: is the template's α effect common-mode across domains? If not, every
-cross-domain α comparison below must be qualified — so fail fast on the assumption.
+Checks that the chat template changes α by about the same amount in every domain. If it doesn't, the
+cross-domain α numbers need a caveat.
 
-### Cell C — contamination probe (per-domain surprisal)
+### Cell C: contamination probe (surprisal per domain)
 ```python
 !cd /content/specdec && python scripts/colab_run_all.py --stage surprisal
 ```
-Gate: the memorization numbers you need beside each per-domain α before trusting it.
-`prose` carries a `probe_strength` tripwire caveat — read it. Writes
-`results/surprisal_qwen_colab.json`.
+Gives the memorisation numbers to read next to each domain's α. Check `probe_strength`, especially for
+`prose`. Writes `results/surprisal_qwen_colab.json`.
 
-### Cell D — the main timing sweep (LAST), incl. batch ∈ {1,2,4,8,16,32}
+### Cell D: timing sweep, including batch sizes 1, 2, 4, 8, 16, 32
 ```python
 !cd /content/specdec && python benchmarks/run_bench.py --config bench-t4 --resume
 ```
-Produces the publishable numbers. This cell prints, and the JSON records:
+Produces the publishable numbers:
 
-- **`COLAB_RELEASE_TAG`** and the full provenance block (GPU, driver, torch, cuda,
-  attn_impl, commit SHA, mask floor).
-- **c with IQR and p90** — `c (draft/target forward cost) = X (IQR .., p90 ..)`.
-  ~0.1 is expected on Qwen 0.5B/3B fp16; the cell prints a loud flag if c > 0.3
-  (a near-equal-size artifact would change the speedup story and the theory plot).
-- **`gather_fraction_of_iteration` per B** — `B=32: speedup=.. gather_frac=X%`. The
-  hole-free cache re-alignment scales with B and length, the same direction as the
-  compute-bound decay, so the decay curve is only interpretable with this visible: if
-  it stays a few percent, the curve is clean; if it grows with B, the decay carries
-  that caveat. (Dev-CPU smoke: ~1.5%, flat across B — the real check is B=32 on the T4.)
-- per-domain α with tokens/sec + speedup, latency p50/p90/p99, TTFT, accepted-length
-  histograms, peak memory, and the batch-size speedup curve over B ∈ {1,2,4,8,16,32}.
+- `COLAB_RELEASE_TAG` and the environment details (GPU, driver, torch, cuda, attention implementation,
+  commit SHA, mask floor).
+- `c`, the draft/target cost ratio, with IQR and p90. The script prints a note if c > 0.3 at B=1. That
+  value is launch-bound, so read it together with `c(B)` from the batch ablation. The FLOP ratio is
+  ~0.17.
+- `gather_fraction_of_iteration` per batch size. Re-aligning the cache costs more as B and length grow,
+  like the compute-bound slowdown. If the share stays at a few percent, the speedup curve can be read
+  directly. If it grows with B, mention it with the curve. In a smoke run on the dev CPU it was ~1.5% at
+  every B.
+- α per domain, tokens/sec, speedup, latency p50/p90/p99, time to first token, accepted-length
+  histograms, peak memory and speedup by batch size.
 
-Read each per-domain α beside its `results/surprisal_qwen_colab.json` entry (Cell C) —
-especially `prose`, whose `probe_strength` marks it a gross-memorization tripwire only.
-`--resume` checkpoints per config (free sessions get preempted). Writes
-`results/bench_bench-t4.json`.
-
----
-
-Why four and not one: folding them into a single run hides which gate failed and
-produces one tangled artifact. Four cells give four auditable results, and a failure
-stops the sequence at the right place.
+Free sessions can be cut off, so results are saved after every config and `--resume` continues from
+there. Writes `results/bench_bench-t4.json`.

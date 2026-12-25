@@ -2,11 +2,5 @@
 #
 # Install with:  pip install -r requirements-base.txt -r requirements-mac.txt
 #
-# Pinned here because local dev is where correctness is established and it should
-# not drift under us. Do NOT install this on Colab -- the benchmark machine uses
-# its runtime's preinstalled CUDA build of torch, and this wheel has no CUDA.
-#
-# The default PyPI macOS arm64 wheel is the CPU+MPS build; there is no separate
-# index URL to configure. Note the test suite runs on CPU and never touches MPS.
-
+# Don't install this on Colab. This wheel has no CUDA, and Colab already has a CUDA build.
 torch==2.9.1

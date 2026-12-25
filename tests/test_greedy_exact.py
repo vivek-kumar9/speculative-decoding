@@ -1,35 +1,22 @@
-"""Phase 2 hard gate: speculative greedy == baseline greedy, token for token.
+"""Speculative greedy decoding must equal baseline greedy decoding, token for token.
 
-Pass/fail, not a tolerance. At ``temperature=0`` the transform makes p' and q'
-one-hot, so ``r < min(1, p'(x)/q'(x))`` is 1 exactly when the draft's argmax equals
-the target's argmax and 0 otherwise, and the residual collapses to a one-hot on the
-target's argmax. Greedy speculative decoding therefore *provably* emits the
-target's greedy sequence. This test exists to check that the property falls out of
-the **general code path** -- there is no ``if temperature == 0`` branch in the
-decoder, and if someone adds one, or breaks the transform, or mis-crops the cache,
-this is what notices.
+At ``temperature=0`` the transform makes p' and q' one-hot, so ``min(1, p'(x)/q'(x))``
+is 1 when the draft's argmax equals the target's argmax and 0 otherwise, and the
+residual is a one-hot on the target's argmax. The output must then be the target's
+greedy sequence. The decoder has no ``if temperature == 0`` branch, so this tests the
+general code path, including the transform and the cache.
 
-Few prompts, long sequences -- and why
---------------------------------------
-Greedy parity is *deterministic*, so extra prompts buy no statistical power. They
-buy code-path coverage only, and ScriptedDraft (tests/test_speculative.py) already
-covers every rollback path exhaustively and by construction. What a real-model gate
-uniquely adds is what a stub cannot fake:
+The test uses few prompts and long sequences. Greedy decoding is deterministic, so more
+prompts don't add statistical power, and ScriptedDraft (tests/test_speculative.py)
+already covers every rollback path. A real model adds two things:
 
-  1. **Long-sequence cache drift.** An off-by-one that survives 32 tokens may still
-     corrupt 256. Drift compounds with length, not with prompt count.
-  2. **Realistic alpha patterns.** Real agree/disagree runs -- streaks of easy
-     tokens, clusters of hard ones -- rather than a scripted schedule.
+  1. **Cache drift over long sequences.** An off-by-one can survive 32 tokens and still break 256.
+  2. **Realistic acceptance patterns**, with runs of easy and hard tokens.
 
-So this trades count for length: 12 prompts (3 per domain) x 256 tokens catches
-more drift than 50 x 32 at similar cost.
+12 prompts (3 per domain) x 256 tokens catch more drift than 50 x 32 at a similar cost.
 
-Tier: this is ``generation_volume`` -- its cost is many autoregressive generations,
-so it runs on the GPU/Colab measurement tier (``make test-colab``), NOT the Mac
-correctness gate. That is a split by NEED, not runtime: it is still a correctness
-test (exact token identity), but volume generation is a GPU concern. The Mac gate's
-rollback coverage comes from the deterministic ScriptedDraft tests, which need no
-volume generation; this gate adds long-sequence drift and realistic alpha on the GPU.
+This is marked ``generation_volume`` because it generates a lot of text, so it runs on
+Colab (``make test-colab``) and not in ``make test``.
 """
 
 from __future__ import annotations
@@ -41,10 +28,9 @@ from specdec.baseline import DecodeConfig, generate_baseline
 from specdec.models import load_config
 from specdec.speculative import generate_speculative
 
-# 12 prompts, 3 per domain. Acceptance rate swings sharply by domain, so a
-# single-domain set would exercise a narrow band of accepted-length behaviour and
-# miss whole rollback regimes. Each is open-ended enough to sustain 256 tokens
-# without collapsing into immediate EOS.
+# 12 prompts, 3 per domain. Acceptance rate differs a lot by domain, so one domain
+# wouldn't cover all rollback cases. Each prompt is open-ended enough to run for 256
+# tokens without an early EOS.
 PROMPTS = [
     # prose
     "In a hole in the ground there lived a hobbit. Not a nasty, dirty, wet hole",
@@ -64,12 +50,12 @@ PROMPTS = [
     "Hi there! I was wondering if you could help me understand",
 ]
 
-MAX_NEW = 256  # long enough for cache drift to compound and show itself
+MAX_NEW = 256  # long enough for cache drift to show
 
 
 @pytest.fixture(scope="module")
 def pair():
-    """The real dev pair. A genuinely-disagreeing draft is the point."""
+    """The dev pair. The draft has to disagree with the target sometimes."""
     from conftest import require_model
 
     transformers = pytest.importorskip("transformers")
@@ -89,10 +75,9 @@ def pair():
 
 @pytest.fixture(scope="module")
 def baselines(pair):
-    """Target greedy continuations, computed once and shared across gammas.
+    """Greedy continuations from the target, computed once and shared across gammas.
 
-    The baseline does not depend on gamma, so recomputing it per gamma would
-    double the most expensive part of the gate for nothing.
+    The baseline doesn't depend on gamma, and it is the slowest part of the test.
     """
     _, target, tok = pair
     out = {}
@@ -102,7 +87,7 @@ def baselines(pair):
             target,
             ids,
             DecodeConfig(max_new_tokens=MAX_NEW, temperature=0.0, strict=True),
-            eos_token_id=None,  # fixed length: drift must not be masked by early stop
+            eos_token_id=None,  # fixed length, so an early stop can't hide drift
         ).new_tokens[0].tolist()
     return out
 
@@ -113,7 +98,7 @@ def baselines(pair):
 def test_speculative_greedy_is_identical_to_baseline_greedy(
     pair, baselines, gamma: int
 ) -> None:
-    """HARD PASS/FAIL over 12 x 256 tokens. Any divergence is a bug in our code."""
+    """12 x 256 tokens, no divergence allowed."""
     draft, target, tok = pair
     divergences: list[str] = []
     total_proposed = 0
@@ -135,8 +120,7 @@ def test_speculative_greedy_is_identical_to_baseline_greedy(
         got = spec.new_tokens[0].tolist()
         want = baselines[prompt]
         if got != want:
-            # Report WHERE it diverged: the index localises a drift bug far better
-            # than the decoded text, since everything before it matched.
+            # Report the index where it diverged, since everything before it matched.
             idx = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
             divergences.append(
                 f"  {prompt[:44]!r} diverged at token {idx}/{MAX_NEW}\n"
@@ -150,9 +134,8 @@ def test_speculative_greedy_is_identical_to_baseline_greedy(
         + "\n".join(divergences[:4])
     )
 
-    # Guard against a vacuous pass. If the draft agreed everywhere, nothing was
-    # ever rejected, the rollback and residual paths never ran, and this test
-    # would be green while checking almost nothing.
+    # If the draft always agreed, nothing was rejected and the rollback and residual
+    # code never ran, so the test would show nothing.
     alpha = total_accepted / total_proposed
     assert 0.0 < alpha < 1.0, (
         f"alpha={alpha:.3f} at gamma={gamma}: the rejection path was never "
@@ -163,11 +146,10 @@ def test_speculative_greedy_is_identical_to_baseline_greedy(
 
 @pytest.mark.needs_model
 def test_greedy_is_not_special_cased(pair) -> None:
-    """The decoder must contain no temperature==0 branch.
+    """The decoder must not contain a temperature==0 branch.
 
-    Greedy correctness has to be a *consequence* of the general rule, not a
-    parallel implementation of it -- otherwise the greedy gate stops being evidence
-    about the code path that actually runs at temperature > 0.
+    With a separate branch, the greedy test would say nothing about the code that runs
+    at temperature > 0.
     """
     import inspect
 

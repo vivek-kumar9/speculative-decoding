@@ -1,19 +1,14 @@
-"""Timing primitives and per-run metrics for the benchmark harness.
+"""Timing functions and per-run metrics for the benchmark.
 
-Timing correctness matters as much as algorithm correctness. The rules, enforced here
-so a caller cannot forget them:
+* ``sync(device)`` before and after every timed region. CUDA kernel launches are async,
+  so without it the clock measures queueing time. :func:`time_region` does this.
+* ``torch.inference_mode()`` around generation. The decoders use the decorator.
+* Warmup iterations are discarded (CUDA context, autotuning, allocator).
+* Median and IQR over repeats, not the mean, because one slow iteration on a shared
+  Colab GPU would pull the mean.
 
-* ``sync(device)`` before AND after every timed region. CUDA kernel launches are
-  async, so a timed region without synchronisation measures enqueue time, not compute
-  time. :func:`time_region` wraps this.
-* ``torch.inference_mode()`` around generation (callers pass already-inference-mode
-  callables; the decoders use the decorator).
-* Warmup iterations are discarded (CUDA context init, autotuning, allocator warmup).
-* Report median and IQR over repeats, never the mean -- a single slow iteration from a
-  shared Colab GPU would drag the mean.
-
-None of these produce a publishable number off CUDA; the harness stamps
-``publishable`` from :func:`specdec.device.is_publishable`.
+Numbers from anything but CUDA are not publishable. The benchmark saves ``publishable``
+from :func:`specdec.device.is_publishable`.
 """
 
 from __future__ import annotations
@@ -28,7 +23,7 @@ from .device import sync
 
 @dataclass
 class Timing:
-    """Median + IQR of a timed quantity over repeats (seconds)."""
+    """Median and IQR of a timed quantity over repeats, in seconds."""
 
     samples: list[float] = field(default_factory=list)
 
@@ -67,11 +62,10 @@ class Timing:
 
 
 def time_region(device, fn: Callable[[], Any]) -> tuple[Any, float]:
-    """Run ``fn`` and return (result, wall_seconds) with device sync on both ends.
+    """Run ``fn`` and return (result, wall_seconds), with a device sync on both ends.
 
-    The sync BEFORE the start time ensures prior async work has drained and is not
-    charged to this region; the sync after ensures this region's work has completed
-    before the clock stops. Without both, the number is meaningless on CUDA.
+    The first sync makes sure earlier async work isn't charged to this region. The
+    second makes sure this region's work has finished before the clock stops.
     """
     sync(device)
     t0 = time.perf_counter()
@@ -81,10 +75,10 @@ def time_region(device, fn: Callable[[], Any]) -> tuple[Any, float]:
 
 
 def _primed_ids(input_ids, prime_len: int, batch_size: int):
-    """Build ``(batch_size, prime_len)`` real token ids from an arbitrary id source.
+    """Build ``(batch_size, prime_len)`` real token ids from any id source.
 
-    The specific tokens are irrelevant to forward cost, so we just tile whatever real
-    ids the caller has (a calibration prompt, or the batch's own input) up to length.
+    Forward cost doesn't depend on which tokens are used, so the given ids are repeated
+    up to the length needed.
     """
     import torch
 
@@ -98,30 +92,20 @@ def _primed_ids(input_ids, prime_len: int, batch_size: int):
 def measure_cost_ratio(draft_model, target_model, input_ids, device,
                        warmup: int = 5, repeats: int = 20,
                        prime_len: int = 64, batch_size: int = 1) -> dict[str, Any]:
-    """Measure c: cost of ONE cached single-token decode forward, draft vs target.
+    """Measure c: the cost of one cached single-token decode step, draft vs target.
 
-    This is what the Leviathan speedup formula's ``c`` actually denotes -- the marginal
-    cost of a decode step *inside the loop* (the draft does gamma of these per iteration,
-    the target one verify), NOT a prefill over the whole prompt. Measuring the prefill /
-    ``use_cache=False`` / batch-1 forward lands in the most launch-overhead-dominated
-    corner and inflates c toward 1, which makes the theory speedup curve pessimistic.
+    This is what ``c`` means in the Leviathan speedup formula. In each iteration the
+    draft does gamma of these steps and the target does one verify pass. Timing a
+    prefill with ``use_cache=False`` at batch 1 mostly measures launch overhead, which
+    pushes c towards 1 and makes the predicted speedup too low.
 
-    Regime, made explicit:
-      * ``use_cache=True`` -- a decode step reads a KV cache, it does not recompute it.
-      * **single new token** on top of a primed cache -- the real per-step shape.
-      * cache **primed to ``prime_len`` tokens** (default 64), NOT length 0. Per-forward
-        cost grows with cache length (attention over the cache); length 0 measures the
-        cheapest possible step, not a realistic mid-generation one. 64 is a realistic
-        mid-generation length for these prompt/answer sizes. The primed cache is rolled
-        back (``crop``) to ``prime_len`` after each timed step, so every repeat times a
-        step at exactly the same cache length.
-      * ``batch_size`` -- measure at the batch size in use. Call once per B to get c(B):
-        as B grows the forward moves from launch-bound (c near 1) toward compute-bound
-        (c toward the ~0.17 FLOP ratio of 0.5B/3B). A c(B) that falls with B is itself
-        the finding -- it shows the B=1 headline value was launch-bound.
+    How it is measured:
+      * ``use_cache=True``, since a decode step reads the KV cache.
+      * One new token on top of a primed cache.
+      * The cache is primed to ``prime_len`` tokens (default 64). Forward cost grows with cache length, so length 0 would measure the cheapest possible step. 64 is a realistic mid-generation length for these prompts. The cache is cropped back to ``prime_len`` after each step, so every repeat times the same length.
+      * ``batch_size`` is the batch size in use. Call once per B to get c(B). As B grows, the forward pass goes from launch-bound (c near 1) towards compute-bound (c near the ~0.17 FLOP ratio of 0.5B/3B). If c(B) falls with B, the value at B=1 was launch-bound.
 
-    c is a property of the loaded pair and hardware, measured not assumed; the
-    theory-vs-measured plot (Phase 6) needs c(B), not one scalar.
+    The theory vs measured plot needs c(B) and not a single value.
     """
     import torch
 
@@ -149,7 +133,8 @@ def measure_cost_ratio(draft_model, target_model, input_ids, device,
 
     draft_t, target_t, c_ratio = Timing(), Timing(), Timing()
     for i in range(warmup + repeats):
-        # Interleave draft/target so shared-GPU clock drift is common-mode in the ratio.
+        # Alternate draft and target, so clock drift on a shared GPU affects both the
+        # same way.
         _, dt = time_region(device, lambda: _decode_step(draft_model, draft_cache))
         draft_cache.crop(prime_len)                          # roll back the token we just appended
         _, tt = time_region(device, lambda: _decode_step(target_model, target_cache))
@@ -168,8 +153,8 @@ def measure_cost_ratio(draft_model, target_model, input_ids, device,
         "prime_len": prime_len,
         "regime": f"cached single-token decode (use_cache=True), warmed, cache primed to {prime_len} tokens",
         "note": "c = per-repeat draft/target cost of ONE cached single-token decode "
-                "forward on a cache primed to prime_len tokens -- the marginal decode-step "
-                "cost the speedup formula's c denotes, NOT a prefill over the whole prompt. "
+                "forward on a cache primed to prime_len tokens, the marginal decode-step "
+                "cost the speedup formula's c denotes, not a prefill over the whole prompt. "
                 "Interleaved so GPU clock drift is common-mode. At B=1 this is launch-bound; "
                 "measure c(B) to watch it fall toward the FLOP ratio as B grows.",
     }

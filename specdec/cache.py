@@ -1,29 +1,16 @@
-"""KV cache wrapper with rollback and invariant checking.
+"""KV cache wrapper with rollback and a length check.
 
-Why this module exists
-----------------------
-Speculative decoding advances a model's KV cache over tokens that may turn out to
-be rejected, so the cache must be rolled back to the accepted prefix on every
-iteration. Off-by-one errors here are the single most dangerous class of bug in
-this project, because they are *silent*: the code runs, no exception fires, the
-output is fluent English, and the sampled distribution is quietly wrong. There is
-no test output that looks different until you measure the distribution itself.
+Speculative decoding runs the cache over tokens that may be rejected, so it has to be
+rolled back to the accepted prefix in every iteration. An off-by-one error here raises
+no exception. The output still reads as fluent English, but it is sampled from the wrong
+distribution. So under ``strict`` mode this is asserted in every iteration:
 
-The defence is an explicit, named invariant that is asserted every iteration under
-``strict`` mode.
+  cache_len == seq_len - 1
 
-The invariant
--------------
-``cache_len == seq_len - 1``
-
-That is: after a forward pass over a sequence of ``seq_len`` tokens, the cache
-holds keys/values for all but the last token, because the last token's logits are
-what we are about to consume and its own K/V are only needed once we commit to a
-*successor*. Equivalently: the cache always describes the context that the next
-forward pass will *extend*, never the token that pass will process.
-
-Concretely, a model whose cache holds ``n`` entries is ready to be fed exactly one
-new token (the token at position ``n``), and will return the distribution for
+After a forward pass over ``seq_len`` tokens, the cache holds keys and values for all
+but the last token. The cache describes the context that the next forward pass will
+extend, and the last token is what that pass will process. A model whose cache holds
+``n`` entries is ready for the token at position ``n`` and returns the distribution for
 position ``n+1``.
 """
 
@@ -40,14 +27,11 @@ class CacheInvariantError(AssertionError):
 
 @dataclass
 class KVCache:
-    """A thin wrapper over HF's ``DynamicCache`` adding rollback + invariants.
+    """A thin wrapper over HF's ``DynamicCache`` that adds rollback checks.
 
-    We wrap rather than reimplement: ``DynamicCache.crop(n)`` already performs the
-    per-layer tensor truncation correctly and is maintained against the model
-    implementations we call. Reimplementing it would mean re-deriving per-architecture
-    cache layouts for no benefit. What HF does *not* provide is the invariant
-    checking, which is the part that actually protects this algorithm -- so that is
-    what this wrapper adds.
+    ``DynamicCache.crop(n)`` already truncates the tensors correctly for each
+    architecture, so it isn't reimplemented here. HF doesn't check that the cache length
+    matches the committed sequence, so this class does.
     """
 
     cache: DynamicCache
@@ -69,10 +53,9 @@ class KVCache:
     def crop(self, max_length: int) -> None:
         """Roll the cache back to ``max_length`` positions.
 
-        Called after accept/reject to discard the K/V of rejected draft tokens.
-        Cropping to a length longer than the cache is a no-op in HF; we treat it
-        as a bug here, because it means the caller's model of the cache state
-        disagrees with reality -- exactly the confusion this class exists to catch.
+        Called after accept/reject to drop the K/V of rejected draft tokens. HF ignores
+        a crop to more than the current length. Here it is an error, because it means
+        the caller is wrong about the cache state.
         """
         if max_length < 0:
             raise ValueError(f"cannot crop {self.name} to negative length {max_length}")
@@ -86,14 +69,12 @@ class KVCache:
             self.cache.crop(max_length)
 
     def crop_to_at_most(self, max_length: int) -> None:
-        """Crop to ``max_length`` only if the cache is longer; otherwise no-op.
+        """Crop to ``max_length`` only if the cache is longer.
 
-        Exists for the draft cache specifically. After an iteration in which every
-        draft token was accepted, the draft cache is legitimately *one short* of
-        the committed prefix -- it never processed its own final proposal, because
-        doing so would cost a forward pass whose logits the algorithm never reads.
-        Asking :meth:`crop` to extend would (correctly) raise there, so the draft
-        uses this instead and re-syncs by catching up on its next forward pass.
+        Used for the draft cache. When every draft token was accepted, the draft cache
+        is one short of the committed prefix, because the draft never processed its own
+        last proposal. :meth:`crop` would raise there. The draft catches up on its next
+        forward pass.
         """
         if self.length > max_length:
             self.crop(max_length)
@@ -103,21 +84,16 @@ class KVCache:
         self.cache = DynamicCache()
 
     def check(self, seq_len: int, expect_lag: int = 0) -> None:
-        """Assert the exact invariant ``cache_len == seq_len - 1 - expect_lag``.
+        """Assert that ``cache_len == seq_len - 1 - expect_lag``.
 
-        ``seq_len`` is the number of committed tokens, including the one whose
-        logits we are about to consume. No-op unless ``strict``, so the assertion
-        costs nothing on the benchmark path while remaining available whenever a
-        result looks suspicious.
+        ``seq_len`` is the number of committed tokens, including the one about to be
+        processed. Does nothing unless ``strict`` is set, so the benchmark doesn't pay
+        for it.
 
-        ``expect_lag`` is an **exact** declaration by the caller, not a tolerance.
-        The caller states how far behind the cache must be, and equality is
-        asserted. This distinction is the whole point: a check that accepted "lag
-        of 0 or 1" would be a range wide enough to contain the very off-by-one
-        this class exists to catch -- it would not be an invariant at all, just a
-        band that happens to include the bug. If the caller knows the draft is
-        exactly one short after a full accept, it must say ``expect_lag=1`` there
-        and ``expect_lag=0`` everywhere else, and each site is then pinned exactly.
+        ``expect_lag`` is an exact value and not a tolerance. The caller says how far
+        behind the cache must be, and equality is asserted. Accepting "a lag of 0 or 1"
+        would let through the off-by-one errors this is meant to catch. The draft passes
+        ``expect_lag=1`` after a full accept and ``expect_lag=0`` everywhere else.
         """
         if not self.strict:
             return
@@ -139,7 +115,7 @@ class KVCache:
                 "A positive drift means the cache holds K/V for tokens that were "
                 "rejected and rolled back; a negative drift means a forward pass "
                 "was skipped. Either way the next forward pass would attend over "
-                "the wrong context and silently sample from the wrong distribution."
+                "the wrong context and sample from the wrong distribution."
             )
 
     def check_matches(self, other: KVCache) -> None:

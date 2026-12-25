@@ -1,23 +1,16 @@
-"""Vanilla autoregressive decoding against an explicit KV cache.
+"""Vanilla autoregressive decoding with an explicit KV cache.
 
-No ``model.generate()``. This is both the speed baseline every speedup is measured
-against and the correctness reference the speculative path must reproduce, so it
-has to be ours end to end -- a baseline you did not write is a baseline you cannot
-reason about when the numbers disagree.
+This doesn't use ``model.generate()``. It is the baseline for every speedup number and
+the reference that speculative decoding has to match, so it is written here in full.
 
-Loop shape
-----------
-The loop is primed on ``prompt[:-1]`` and then feeds exactly one committed token
-per iteration. That is one token more awkward than the obvious "forward the whole
-prompt, then loop" structure, and it is deliberate: it makes the cache invariant
+The loop is primed on ``prompt[:-1]`` and then feeds one committed token per iteration.
+Forwarding the whole prompt first would be simpler, but this way
 
-    cache_len == seq_len - 1
+  cache_len == seq_len - 1
 
-hold uniformly at the top of *every* iteration, including the first. The same
-invariant then carries over unchanged to speculative decoding, where the target is
-fed ``[last_committed_token, x_1, ..., x_gamma]`` and therefore needs a cache that
-holds everything *except* the last committed token. Sharing one invariant across
-both decoders is what makes the strict-mode assertion meaningful.
+holds at the top of every iteration, including the first. The same rule holds in
+speculative decoding, where the target is fed ``[last_committed_token, x_1, ...,
+x_gamma]`` and needs a cache with everything except the last committed token.
 """
 
 from __future__ import annotations
@@ -40,27 +33,24 @@ class DecodeConfig:
     top_k: int | None = None
     top_p: float | None = None
     strict: bool = False
-    # Mask logits at index >= this to -inf, identically for draft and target.
-    # Set from len(tokenizer) by models.load_pair. Untrained embedding padding rows
-    # carry arbitrary logits and can be emitted as undecodable ids -- see
-    # sampling.apply_sampling_transform. Not optional on any padded-vocab model.
+    # Logits at index >= this are set to -inf for both draft and target.
+    # models.load_pair sets it from len(tokenizer). Untrained padding rows have
+    # arbitrary logits and can be emitted as ids that don't decode, so any model with a
+    # padded vocabulary needs this. See sampling.apply_sampling_transform.
     mask_id_floor: int | None = None
-    # Stop after this many speculative ITERATIONS rather than after
-    # max_new_tokens. Fixed-iteration decoding keeps this_gamma == gamma always, so
-    # no iteration is budget-clamped. That matters for distribution studies: the
-    # alternative is excluding clamped iterations, which conditions on "not the
-    # final iteration" -- a selection effect you then have to reason about -- and it
-    # breaks the estimating-equation identity, which holds only at constant gamma.
+    # Stop after this many speculative iterations and not after max_new_tokens. The
+    # budget then never clamps gamma, so this_gamma == gamma in every iteration.
+    # Distribution studies need this: dropping clamped iterations afterwards is a
+    # selection effect, and the estimating-equation identity only holds at constant
+    # gamma.
     max_iterations: int | None = None
-    # Record a per-iteration trace (speculative only). Opt-in: the benchmark path
-    # should not grow a list per iteration, and only the Phase 6 distributional
-    # analysis needs it.
+    # Record a per-iteration trace (speculative only). Off by default, since only the
+    # distribution analysis uses it.
     trace: bool = False
     # Record the target's next-token logits at every committed position (speculative
-    # only). These are the logits the incremental, roll-back-able KV cache actually
-    # produced. Comparing them to a fresh full-sequence forward pass is the Tier 2
-    # "shadow check": if the cache was ever wrong, they diverge by O(1). Opt-in --
-    # the logit rows are large (V per committed token). See test_equivalence.py.
+    # only), as produced by the incremental cache. The Tier 2 shadow check compares them
+    # with a fresh full pass: if the cache was ever wrong, they differ by O(1). Off by
+    # default because each row has V values. See test_equivalence.py.
     record_logits: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -82,13 +72,12 @@ class DecodeResult:
     new_tokens: torch.Tensor         # (B, new_tokens)
     num_forward_passes: int = 0      # target-model forward passes
     stats: dict[str, Any] = field(default_factory=dict)
-    # Per-iteration records, populated only when DecodeConfig.trace is set.
-    # Deliberately NOT in stats: it must not bloat every results JSON, and only
-    # the Phase 6 distributional analysis consumes it.
+    # Per-iteration records, filled only when DecodeConfig.trace is set. Kept out of
+    # stats so they don't end up in every results JSON.
     trace: list = field(default_factory=list)
-    # (num_emitted, vocab) target logits at each committed position, populated only
-    # when DecodeConfig.record_logits is set. Aligned so row k is the distribution
-    # that produced the emitted token at absolute position prompt_len + k.
+    # (num_emitted, vocab) target logits at each committed position, filled only when
+    # DecodeConfig.record_logits is set. Row k is the distribution that produced the
+    # token at absolute position prompt_len + k.
     committed_logits: torch.Tensor | None = None
 
     def text(self, tokenizer) -> list[str]:
@@ -108,18 +97,14 @@ def generate_baseline(
 
     Args:
         model: a causal LM.
-        input_ids: ``(B, L)`` prompt token ids. All rows must be the same length;
-            ragged prompts need padding, which arrives with the batch ablation.
+        input_ids: ``(B, L)`` prompt token ids. All rows must have the same length.
         config: decoding parameters.
-        generator: explicit RNG stream. Threaded rather than global so the
-            baseline and speculative decoders can draw independently.
+        generator: RNG stream, passed in so the baseline and speculative decoders can draw independently.
         eos_token_id: stop once every row has emitted EOS.
-        attention_mask: ``(B, L)``; defaults to all-ones.
+        attention_mask: ``(B, L)``; defaults to all ones.
 
     Returns:
-        A :class:`DecodeResult`. ``num_forward_passes`` counts model calls, which
-        is what the speculative path reduces and therefore the quantity the
-        theory predicts.
+        A :class:`DecodeResult`. ``num_forward_passes`` counts model calls, which is what speculative decoding reduces.
     """
     if input_ids.dim() != 2:
         raise ValueError(f"input_ids must be (B, L), got {tuple(input_ids.shape)}")
@@ -134,9 +119,8 @@ def generate_baseline(
     seq = input_ids
     forward_passes = 0
 
-    # Prime on everything except the final prompt token, establishing
-    # cache_len == seq_len - 1 before the first iteration. A length-1 prompt needs
-    # no priming: cache_len == 0 == seq_len - 1 already holds.
+    # Prime on everything except the final prompt token, so cache_len == seq_len - 1
+    # before the first iteration. A length-1 prompt needs no priming.
     if prompt_len > 1:
         model(
             input_ids=seq[:, :-1],
@@ -150,7 +134,7 @@ def generate_baseline(
     new_tokens: list[torch.Tensor] = []
 
     for _ in range(config.max_new_tokens):
-        # Invariant holds at the top of every iteration.
+        # Holds at the top of every iteration.
         cache.check(seq.shape[1])
 
         out = model(
@@ -161,8 +145,7 @@ def generate_baseline(
         )
         forward_passes += 1
 
-        # Both models go through the identical transform. Same function, same
-        # argument order, no exceptions -- see sampling.apply_sampling_transform.
+        # Draft and target both go through this same transform.
         probs = apply_sampling_transform(
             out.logits[:, -1, :],
             temperature=config.temperature,
@@ -172,8 +155,8 @@ def generate_baseline(
         )
         next_token = sample_from_probs(probs, generator=generator).unsqueeze(-1)
 
-        # A finished row emits EOS forever, so its text is unaffected by however
-        # many extra steps the batch runs to keep its slower rows going.
+        # A finished row keeps emitting EOS, so extra steps for the slower rows don't
+        # change its text.
         if eos_token_id is not None:
             next_token = torch.where(
                 finished.unsqueeze(-1),

@@ -1,23 +1,12 @@
-"""Measure Qwen2 vocab-padding mass and KV-cache headroom on the T4. One cell.
+"""Measures Qwen2 vocab-padding mass and KV-cache size on the T4. Runs in one cell.
 
-Two questions, both measured rather than argued:
+1. **How much softmax mass is on untrained padding rows?**
+   Qwen2.5 has ``len(tokenizer)=151665`` but ``config.vocab_size=151936``. The 271 extra rows are untrained and match no token, but they have logits. The residual ``norm(max(0, p'-q'))`` covers the whole vector, so a rejection can emit an id that doesn't decode. An all-zero embedding row gives logit 0.0, which is above every real token with a negative logit.
 
-1. **How much softmax mass sits on untrained padding rows?**
-   Qwen2.5 has ``len(tokenizer)=151665`` but ``config.vocab_size=151936`` -- 271
-   untrained rows that decode to no token. They still carry logits. The residual
-   ``norm(max(0, p'-q'))`` spans the whole vector and the two models' untrained
-   rows are independently arbitrary, so a rejection can emit an undecodable id. An
-   all-zero embedding row gives logit 0.0, which out-ranks every rare-but-real
-   token with a negative logit.
+   This cell reports the mass at temperature=1.0 with no top-p, on real prefixes, for both models. The mask is applied whatever the result, because emitting such an id is a bug at any frequency.
 
-   This cell reports the mass at temperature=1.0 with no top-p, over real prefixes,
-   for both models -- so the fix is justified by a number rather than by the
-   argument alone. The mask ships regardless (the failure mode is a correctness
-   bug, not a frequency question), but the magnitude belongs in the record.
-
-2. **How much VRAM does the KV cache actually need?**
-   Computed from the configs, not assumed. GQA makes the cache far smaller than an
-   MHA intuition suggests, which is what decides how far the batch ablation can run.
+2. **How much VRAM does the KV cache need?**
+   Computed from the configs. GQA makes the cache much smaller than MHA would, and this decides how large the batch ablation can go.
 """
 
 # ============================ COLAB CELL START ============================
@@ -54,8 +43,8 @@ PREFIXES = [
 ]
 
 torch.cuda.reset_peak_memory_stats()
-# fp32 for the distribution study: keep numerics comparable to the Mac rather than
-# introducing an fp16 confound into a question about distributions.
+# fp32 for the distribution study, so the numbers can be compared with the Mac
+# without fp16 effects.
 o["dtype_for_padding_measurement"] = "float32"
 
 for role, name in (("draft", DRAFT), ("target", TARGET)):
@@ -109,13 +98,13 @@ p = subprocess.run([sys.executable, "/tmp/_pad.py"], capture_output=True, text=T
 raw = p.stdout + p.stderr
 line = next((l for l in raw.splitlines() if l.startswith("SPECDEC_PAD ")), None)
 
-# The runtime image is what pins reproducibility here; record it on EVERY script.
+# The runtime image is what makes Colab runs reproducible, so every script records it.
 tag = os.environ.get("COLAB_RELEASE_TAG")
 print("=" * 74)
 print(f"COLAB_RELEASE_TAG : {tag}")
 
 if line is None:
-    print("FAIL — check did not complete:\n", raw[-3000:])
+    print("FAIL: check did not complete:\n", raw[-3000:])
 else:
     r = json.loads(line[len("SPECDEC_PAD "):])
     r["colab_release_tag"] = tag

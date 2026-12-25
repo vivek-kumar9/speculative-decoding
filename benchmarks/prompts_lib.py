@@ -1,24 +1,20 @@
-"""Shared plumbing for building the benchmark prompt sets.
+"""Shared code for building the benchmark prompt sets.
 
-The prompt sets are a *correctness* deliverable, not formatting: two confounds are
-easy to introduce and expensive to find after a sweep runs on top of them.
+Two things could distort the results:
 
-1. Provenance / contamination. Prompts must be genuine human/task text, never
-   model-generated -- an LLM writing the prompts inflates acceptance rate because
-   the draft finds LLM-flavoured continuations easy, so alpha would measure "how
-   predictable is synthetic text" instead of workload difficulty. Worse,
-   memorization inflates alpha *unevenly* across domains (Qwen has surely seen
-   GSM8K and popular stdlib far more than obscure prose), which corrupts the exact
-   alpha-vs-domain comparison the ablation makes. So sources lean uncontaminated
-   AND domain-uncorrelated. Qwen2.5 publishes no explicit cutoff; its weights were
-   released 2024-09-19, so material created after that is the surely-unseen bar.
+1. Contamination. Prompts must be real human or task text and never model-generated. A
+   draft model finds LLM-style text easy to continue, so generated prompts would raise
+   the acceptance rate. Memorised text also raises it, and by different amounts per
+   domain (Qwen has seen GSM8K and popular stdlib code far more than obscure prose),
+   which would distort the alpha vs domain comparison. Qwen2.5 has no published cutoff
+   date. Its weights were released on 2024-09-19, so anything created after that can't
+   have been seen.
 
-2. Length. If prompt length varies with domain, the cross-domain alpha comparison
-   confounds difficulty with length. Every prompt is filtered to a common Qwen-token
-   band and the per-set length distribution is recorded so a reader can see the
-   domains are comparable.
+2. Length. If prompt length differs by domain, the comparison mixes difficulty with
+   length. All prompts are filtered to a common range of Qwen tokens, and the length
+   distribution of each set is saved.
 
-Every prompt row carries its own provenance so the set is auditable downstream.
+Every prompt row records where it came from.
 """
 
 from __future__ import annotations
@@ -30,13 +26,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 QWEN_MODEL = "Qwen/Qwen2.5-3B-Instruct"
-QWEN_RELEASE = "2024-09-19"     # weights release; the surely-unseen bar (no official cutoff)
+QWEN_RELEASE = "2024-09-19"  # weights release date (there is no official cutoff)
 
-# Common Qwen-token length band + a target median. A realistic prefix, held roughly
-# constant across domains so alpha-vs-domain is not confounded by length. The
-# builders sample toward TARGET_MEDIAN so the per-domain medians converge rather than
-# each domain sitting at its own natural length (code signatures short, math templates
-# long). The residual spread is reported in _length_summary.json.
+# Common length range in Qwen tokens, and a target median. The builders sample towards
+# TARGET_MEDIAN so the domains end up with similar medians. Otherwise code signatures
+# would be short and math templates long. The remaining spread is in
+# _length_summary.json.
 MIN_TOKENS = 15
 MAX_TOKENS = 30
 TARGET_MEDIAN = 21
@@ -52,7 +47,7 @@ class Prompt:
     source: str
     license: str
     provenance: str          # exact origin: repo@commit, gutenberg id, template id, oasst id
-    post_release: bool       # created after the 2024-09-19 Qwen2.5 release (surely unseen)
+    post_release: bool  # created after the 2024-09-19 Qwen2.5 release
     n_tokens: int = 0
 
     def to_json(self) -> dict[str, Any]:
@@ -66,7 +61,7 @@ def get_tokenizer():
 
 
 def _n_tokens(tokenizer, text: str) -> int:
-    # No special tokens: we measure the raw prompt length, not template overhead.
+    # No special tokens: this is the raw prompt length, without the chat template.
     return len(tokenizer(text, add_special_tokens=False).input_ids)
 
 
@@ -78,14 +73,14 @@ def finalize_set(
     seed: int = 1234,
     holdout: int = 50,
 ) -> tuple[list[Prompt], list[Prompt]]:
-    """Tokenize, length-filter, dedupe, and split into (prompt set, held-out ref).
+    """Tokenize, filter by length, remove duplicates, and split into (prompt set, held-out
+    set).
 
-    The held-out set is a DISJOINT sample from the same source, used by the
-    surprisal probe as a same-register reference: for post-release sources
-    (math/code) it is genuinely unseen and gives the baseline surprisal directly;
-    for pre-release sources (prose/chat) it detects whether the chosen prompts are
-    anomalously memorised relative to their source population. Deterministic given
-    the candidate order and seed. Raises if fewer than ``target`` survive.
+    The held-out set is a separate sample from the same source, used by the surprisal
+    probe. For post-release sources (math/code) it is unseen and gives the baseline
+    surprisal. For pre-release sources (prose/chat) it shows whether the chosen prompts
+    are memorised more than the rest of their source. The result depends only on the
+    candidate order and the seed. Raises if fewer than ``target`` prompts are left.
     """
     import random
 
@@ -110,12 +105,11 @@ def finalize_set(
         raise ValueError(
             f"{domain}: only {len(kept)} prompts survived length-filtering to "
             f"[{MIN_TOKENS},{MAX_TOKENS}] tokens, need {target}. Widen the source, "
-            "not the band -- the band keeps domains comparable."
+            "not the band. The band keeps domains comparable."
         )
 
-    # Length-matched sampling: take from a core band around TARGET_MEDIAN first, so
-    # every domain's median lands near the same value instead of at its own natural
-    # length. Fall back to the wider band only if the core is too thin.
+    # Sample from a narrow range around TARGET_MEDIAN first, so all domains have similar
+    # medians. Use the wider range only if there aren't enough.
     rng = random.Random(seed)
     core = [p for p in kept if abs(p.n_tokens - TARGET_MEDIAN) <= CORE_HALFWIDTH]
     rest = [p for p in kept if abs(p.n_tokens - TARGET_MEDIAN) > CORE_HALFWIDTH]

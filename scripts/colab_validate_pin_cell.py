@@ -15,7 +15,7 @@ before = torch.__version__
 out = sh(f"{sys.executable} -m pip install 'transformers==4.57.6' 2>&1 | tail -4")
 print("\n--- pip ---\n" + out)
 if "Uninstalling torch-" in out or "Downloading torch-" in out:
-    print("!! WARNING: pip moved torch — the pin is NOT torch-neutral here")
+    print("!! WARNING: pip changed torch, so the pin is not torch-neutral here")
 
 CHECK = r'''
 import json, torch, transformers, inspect
@@ -54,7 +54,7 @@ p = subprocess.run([sys.executable, "/tmp/c.py"], capture_output=True, text=True
 line = next((l for l in (p.stdout + p.stderr).splitlines() if l.startswith("R ")), None)
 print("\n" + "=" * 60)
 if not line:
-    print("RESULT: FAIL — check crashed:\n", (p.stdout + p.stderr)[-2000:])
+    print("RESULT: FAIL. Check crashed:\n", (p.stdout + p.stderr)[-2000:])
 else:
     r = json.loads(line[2:]); print(json.dumps(r, indent=2))
     print("=" * 60); print("RESULT:", r["verdict"])

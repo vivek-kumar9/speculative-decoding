@@ -1,14 +1,14 @@
 """Speculative decoding for LLM inference acceleration.
 
-An from-scratch implementation of the algorithm in:
+A from-scratch implementation of the algorithm in:
 
-* Leviathan, Kalman & Matias (2023), *Fast Inference from Transformers via
-  Speculative Decoding*, arXiv:2211.17192 (ICML 2023).
-* Chen et al. (2023), *Accelerating Large Language Model Decoding with
-  Speculative Sampling*, arXiv:2302.01318.
+* Leviathan, Kalman & Matias (2023), *Fast Inference from Transformers via Speculative
+  Decoding*, arXiv:2211.17192 (ICML 2023).
+* Chen et al. (2023), *Accelerating Large Language Model Decoding with Speculative
+  Sampling*, arXiv:2302.01318.
 
 Notation follows Leviathan: ``p`` is the target, ``q`` is the draft. See
-:mod:`specdec.sampling` for why that matters.
+:mod:`specdec.sampling`.
 """
 
 from __future__ import annotations

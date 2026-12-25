@@ -1,31 +1,27 @@
-"""Ragged-acceptance batched speculative decoding.
+"""Batched speculative decoding where rows accept different numbers of tokens.
 
-The hardest correctness surface in the technique, and invisible to every single-
-sequence test: at ``B > 1`` different rows accept different numbers of draft tokens
-in the same iteration (row A accepts 4, row B accepts 1), so each row commits a
-different amount and each row's KV cache must be rolled back to its OWN accepted
-length -- without leaking state across the batch dimension.
+With ``B > 1``, rows accept different numbers of draft tokens in the same iteration (row
+A accepts 4, row B accepts 1). Each row then commits a different amount, and its KV
+cache has to be rolled back to its own length without mixing rows. The single-sequence
+tests can't check this.
 
 Representation
 --------------
-Sequences are **left-padded** (real tokens right-aligned), so every row's current
-token sits at the same rightmost index and a single column feeds them all.
-``position_ids`` come from the cumulative sum of the attention mask, so each row's
-real tokens get positions ``0..len-1`` regardless of how much left-padding it has.
+Sequences are left-padded, so every row's current token is in the same rightmost column.
+``position_ids`` come from the cumulative sum of the attention mask, so each row's real
+tokens get positions ``0..len-1`` whatever the padding.
 
-Rollback is **hole-free**: after accept, the cache is physically re-aligned per row
-(rejected drafts gathered out, survivors right-aligned) rather than masked in place.
-Masked holes would accumulate for rows that persistently accept less, and they cost
-both memory and attention compute -- exactly what the batch-size ablation measures,
-so leaving holes would corrupt the finding.
+Rollback leaves no holes. After accept/reject, each row of the cache is re-aligned:
+rejected tokens are removed and the rest is right-aligned. Masking rejected tokens in
+place would leave holes that pile up in rows that accept less, and these cost memory and
+attention time, which would distort the batch-size ablation.
 
 No draft lag
 ------------
-The single-sequence decoder lets the draft cache lag by one (it never processes its
-own last proposal). In a batch that lag is *ragged* -- only full-accept rows lag --
-which makes cache bookkeeping much harder. So the batched draft processes its last
-proposal too (one extra cheap draft forward per iteration), and BOTH caches then end
-at ``committed - 1`` every iteration and re-align with a single shared index.
+In the single-sequence decoder the draft cache can be one token behind. In a batch only
+some rows would lag, which makes the bookkeeping much harder. So the batched draft also
+processes its last proposal (one extra draft pass per iteration), and both caches end at
+``committed - 1`` in every iteration and share one index.
 """
 
 from __future__ import annotations
@@ -43,11 +39,10 @@ from .sampling import acceptance_prob, apply_sampling_transform, residual_probs,
 
 
 def _gather_along_time(cache, index: torch.Tensor) -> None:
-    """Re-index every layer's K/V along the time axis in place (the hole-free rollback).
+    """Re-index every layer's K/V along the time axis in place.
 
-    ``index`` is ``(B, T_new)``; entry ``[b, j]`` is the source time position that
-    destination ``j`` of row ``b`` holds. Padding destinations point at 0 and are
-    masked out by attention. Physically drops rejected-draft K/V, right-aligns survivors.
+    ``index`` is ``(B, T_new)``. Entry ``[b, j]`` is the source position for destination
+    ``j`` of row ``b``. Padding destinations point at 0 and are masked out by attention.
     """
     idx = index.clamp(min=0)
     for layer in cache.layers:
@@ -58,10 +53,10 @@ def _gather_along_time(cache, index: torch.Tensor) -> None:
 
 
 def _forward(model, tokens, cache_mask, cache):
-    """One batched forward feeding ``tokens`` (B, N) on top of ``cache``.
+    """One batched forward pass feeding ``tokens`` (B, N) on top of ``cache``.
 
-    position_ids come from the full (cache + new) attention mask so left-padding and
-    rolled-back gaps never shift a row's positions. Returns logits (B, N, V).
+    position_ids come from the full (cache + new) attention mask, so left-padding
+    doesn't shift a row's positions. Returns logits (B, N, V).
     """
     B, N = tokens.shape
     ones = torch.ones(B, N, dtype=cache_mask.dtype, device=tokens.device)
@@ -79,11 +74,10 @@ class BatchStats:
     accepted: int = 0
     emitted_per_row: list | None = None
     target_forward_passes: int = 0
-    # Gather-profiling (only populated when profile=True): the per-iteration hole-free
-    # cache re-alignment is a full KV gather whose cost scales with B and sequence
-    # length -- the SAME direction as the compute-bound decay the batch ablation
-    # measures. Timing it separately lets the decay curve be read with this
-    # implementation overhead visible and separable, not silently confounded.
+    # Gather timing, filled only when profile=True. Re-aligning the cache is a full KV
+    # gather in every iteration, and its cost grows with B and sequence length, the same
+    # direction as the compute-bound slowdown that the batch ablation measures. Timing
+    # it separately keeps the two apart.
     gather_seconds: float = 0.0
     iteration_seconds: float = 0.0
 
@@ -114,16 +108,15 @@ def generate_speculative_batched(
     eos_token_id: int | None = None, pad_token_id: int | None = None,
     record_logits: bool = False, profile: bool = False,
 ) -> DecodeResult:
-    """Speculative decoding for a batch with per-row ragged acceptance.
+    """Speculative decoding for a batch where each row accepts its own number of tokens.
 
-    ``input_ids`` is ``(B, L)`` LEFT-padded; ``attention_mask`` (defaults all-real)
-    marks real tokens. Emits each row's own target distribution. ``new_tokens`` is
-    ``(B, max_emitted)`` right-padded with ``pad_token_id``.
+    ``input_ids`` is ``(B, L)``, left-padded. ``attention_mask`` marks real tokens and
+    defaults to all real. Each row follows its own target distribution. ``new_tokens``
+    is ``(B, max_emitted)``, right-padded with ``pad_token_id``.
 
-    ``profile=True`` syncs around the cache-gather and the whole iteration and records
-    ``gather_fraction`` -- how much of per-iteration wall-clock the hole-free rollback
-    costs. Use it in a SEPARATE pass (the syncs perturb absolute timing); the fraction
-    is what disambiguates gather overhead from the fundamental compute-bound decay.
+    ``profile=True`` syncs around the cache gather and the whole iteration and records
+    ``gather_fraction``, the share of iteration time spent on rollback. Run it in a
+    separate pass, because the syncs change absolute timing.
     """
     device = input_ids.device
     B = input_ids.shape[0]
@@ -152,9 +145,8 @@ def generate_speculative_batched(
                         draft_cache, target_cache)
 
     def _all_done() -> bool:
-        # A row is done when it has hit EOS or reached the token budget. Continue while
-        # ANY row is still generating -- stopping when the FASTEST row finishes would
-        # strand slower rows with fewer tokens than requested.
+        # A row is done at EOS or at the token budget. Continue while any row is still
+        # going, or the slower rows would get fewer tokens than requested.
         return all(bool(finished[b]) or stats.emitted_per_row[b] >= budget for b in range(B))
 
     while not _all_done():
@@ -175,7 +167,7 @@ def generate_speculative_batched(
             q_probs.append(q)
             draft_tokens.append(x)
             cur = x.unsqueeze(-1)
-        # process the final proposal so the draft cache ends at committed-1 too.
+        # Process the last proposal so the draft cache also ends at committed-1.
         _forward(draft_model, cur, dmask, draft_cache)
         drafts = torch.stack(draft_tokens, dim=1)          # (B, gamma)
 
@@ -217,8 +209,8 @@ def generate_speculative_batched(
                 recorded[b].append(tlogits[b, :len(toks), :].detach().clone())
 
         # ---- 5. Hole-free per-row cache rollback via one shared gather ----
-        # Post-forward both caches hold real content = (prev_real + gamma + 1) per row,
-        # right-aligned. Row b keeps its first (new_committed - 1) real positions.
+        # After the forward pass both caches hold (prev_real + gamma + 1) real positions
+        # per row, right-aligned. Row b keeps its first (new_committed - 1).
         keep = torch.tensor([len(c) - 1 for c in committed], device=device).clamp(min=0)
         Cnew = int(keep.max().item())
         Cver_t, Cver_d = target_cache.length, draft_cache.length
@@ -271,11 +263,11 @@ def generate_baseline_batched(
     config: DecodeConfig, generator: torch.Generator | None = None,
     eos_token_id: int | None = None, pad_token_id: int | None = None,
 ) -> DecodeResult:
-    """Vanilla batched autoregressive decoding (left-padded) -- the batch-ablation baseline.
+    """Vanilla batched autoregressive decoding (left-padded), the baseline for the batch
+    ablation.
 
-    The denominator every batched speedup is measured against, at matching B. Standard
-    token-by-token generation with a growing KV cache, position_ids from the attention
-    mask so left-padding does not shift positions.
+    Every batched speedup is measured against this at the same B. position_ids come from
+    the attention mask, so left-padding doesn't shift positions.
     """
     device = input_ids.device
     B = input_ids.shape[0]

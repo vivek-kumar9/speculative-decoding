@@ -1,22 +1,16 @@
-# Exact pins for everything EXCEPT torch. Installs identically on the M1 and on Colab.
+# Exact pins for everything except torch. Installs the same way on the M1 and on Colab.
 #
-# Every version here is the version actually resolved and tested on the dev
-# machine (Python 3.12.0, macOS arm64), read back from `pip list`. None are
-# guessed.
+# These are the versions installed and tested on the dev machine (Python 3.12.0, macOS
+# arm64), read from `pip list`.
 #
-# torch is deliberately absent -- see requirements-mac.txt (local dev) and the
-# Colab bootstrap cell (which uses the runtime's preinstalled build). Rationale:
-# correctness runs on the Mac and benchmarks run on Colab, so the two machines
-# never need matching torch, and a ~2.5GB reinstall per ephemeral Colab session
-# buys nothing. Reproducibility on the benchmark machine comes from pinning the
-# Colab *runtime image*; the resolved torch version is recorded into every
-# results JSON instead of being pinned.
+# torch isn't here. See requirements-mac.txt for the Mac. Colab uses its preinstalled
+# build, because a ~2.5GB reinstall in every session isn't worth it. Runs there are made
+# reproducible by pinning the Colab runtime image, and the torch version is saved in every
+# results JSON.
 #
-# transformers is pinned to the last stable 4.x. The 5.x line rewrote the cache
-# APIs that specdec/cache.py depends on. Verified empirically on 4.57.6:
-# DynamicCache.crop(max_length) is present and rolls back GPT-2 caches correctly
-# (see tests/test_cache.py).
-
+# transformers is pinned to the last stable 4.x. 5.x rewrote the cache APIs that
+# specdec/cache.py uses. Tested on 4.57.6: DynamicCache.crop(max_length) exists and rolls
+# back GPT-2 caches correctly (see tests/test_cache.py).
 transformers==4.57.6
 tokenizers==0.22.2
 safetensors==0.8.0

@@ -1,8 +1,7 @@
-# Speculative decoding -- developer entry points.
+# Commands for this project.
 #
-# The test suite runs on CPU with the GPT-2 pairs and must stay under ~5 minutes
-# total. It never touches MPS: correctness must not depend on a backend whose
-# numerics this project does not validate.
+# The test suite runs on CPU with the GPT-2 pairs and should stay under ~5 minutes.
+# It never uses MPS.
 
 PYTHON ?= .venv/bin/python
 PYTEST ?= .venv/bin/pytest
@@ -16,14 +15,13 @@ help:
 	@echo "  fetch-models Download the dev-pair weights into the HF cache (run once)"
 	@echo "  test         Full correctness suite on CPU (gpt2 pairs, ~5 min budget)"
 	@echo "  test-fast    Analytic + unit tests only, no model weights (seconds)"
-	@echo "  bench        Run the benchmark sweep (CUDA only; warns loudly otherwise)"
+	@echo "  bench        Run the benchmark sweep (CUDA only; prints a warning otherwise)"
 	@echo "  bench-resume Resume an interrupted sweep, skipping configs already on disk"
 	@echo "  plots        Regenerate figures from committed results/*.json"
 	@echo "  reproduce    Regenerate every README figure from scratch"
 
-# The suite is offline by default (see tests/conftest.py), so weights must be
-# fetched once up front. Splitting this out keeps `make test` hermetic: its
-# runtime is a property of the code, not of the network.
+# The suite is offline by default (see tests/conftest.py), so the weights have to be
+# downloaded once first.
 fetch-models:
 	SPECDEC_ALLOW_DOWNLOAD=1 $(PYTHON) scripts/fetch_models.py
 
@@ -37,23 +35,17 @@ install:
 install-mac:
 	$(PYTHON) -m pip install -r requirements-base.txt -r requirements-mac.txt
 
-# The correctness gate. Split by AXIS, not runtime: everything exact and
-# deterministic that does NOT need volume generation. This is the ~5-minute Mac
-# gate. The shadow check stays here -- it is exact -- even though it generates a few
-# sequences; "generation_volume" means MANY generations (a sweep-scale count), which
-# is a Colab measurement concern, not a correctness one. A test is never moved out
-# for being slow, only for needing volume generation, so a correctness test can
-# never quietly fall out of the gate.
+# Correctness tests. Everything exact and deterministic, including the shadow check.
+# Tests that need many generations are marked "generation_volume" and run on Colab. A
+# test gets that mark only for how much it generates, not for being slow.
 test:
 	$(PYTEST) tests/ -v -m "not generation_volume"
 
-# Everything that needs no model weights. Runs in seconds; use while iterating.
+# Tests that need no model weights. Takes seconds.
 test-fast:
 	$(PYTEST) tests/ -v -m "not needs_model"
 
-# Volume-generation tests (the 50-prompt greedy gate, and Phase 5 sweep validation).
-# Their cost is many autoregressive generations, so they belong on the GPU/Colab
-# tier, not the Mac gate. Run explicitly or on Colab.
+# Tests that generate a lot of text, such as the long greedy test. Run on Colab.
 test-colab:
 	$(PYTEST) tests/ -v -m "generation_volume"
 
@@ -66,7 +58,7 @@ bench-resume:
 plots:
 	$(PYTHON) scripts/make_plots.py
 
-# Regenerates every figure in the README from committed raw results.
+# Regenerates the README figures from the JSON files in results/.
 reproduce: test plots
 	@echo "Reproduced. Figures under results/."
 

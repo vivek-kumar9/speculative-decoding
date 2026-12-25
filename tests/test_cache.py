@@ -1,14 +1,11 @@
-"""KV cache rollback and invariant tests.
+"""KV cache rollback and length-check tests.
 
-These verify the machinery Phase 2 leans on: that ``crop`` genuinely truncates a
-real GPT-2 cache, that a cropped-and-replayed cache is numerically identical to
-one that never saw the rejected tokens, and that the strict-mode invariant fires
-on the off-by-one errors it exists to catch.
+These check that ``crop`` really truncates a GPT-2 cache, that a cropped and replayed
+cache gives the same result as one that never saw the rejected tokens, and that strict
+mode catches off-by-one errors.
 
-The middle claim is the important one. Speculative decoding advances the cache
-over draft tokens that may be rejected and then rolls back. If rollback leaves any
-residue, the next forward pass attends over contaminated context and the output
-distribution is silently wrong -- fluent text, wrong distribution, no exception.
+If rollback left anything behind, the next forward pass would use the wrong context. The
+text would still be fluent, with no exception, but from the wrong distribution.
 """
 
 from __future__ import annotations
@@ -20,7 +17,7 @@ from specdec.cache import CacheInvariantError, KVCache
 
 
 # --------------------------------------------------------------------------
-# Invariant logic (no models)
+# Length check (no models)
 # --------------------------------------------------------------------------
 
 
@@ -31,23 +28,21 @@ def test_invariant_passes_when_satisfied() -> None:
 
 
 def test_invariant_is_noop_when_not_strict() -> None:
-    """Strict mode is opt-in so the benchmark path pays nothing for it."""
+    """Strict mode is off by default, so it costs the benchmark nothing."""
     cache = KVCache.empty(strict=False)
     cache.check(seq_len=999)  # would be a violation under strict
 
 
 # --------------------------------------------------------------------------
-# expect_lag is an exact declaration, NOT a tolerance
+# expect_lag is an exact value, not a tolerance
 # --------------------------------------------------------------------------
 #
-# This is the property that keeps check() an invariant. A check that accepted
-# "lag of 0 or 1" would be a band wide enough to contain the very off-by-one it
-# exists to catch. The caller declares the lag it expects; equality is asserted.
-# Both directions below must fail, which is what proves it is not a range.
+# The caller gives the lag it expects, and equality is asserted. Accepting "a lag of 0
+# or 1" would let the off-by-one errors through. Both cases below must fail.
 
 
 def test_expect_lag_zero_rejects_a_lagging_cache() -> None:
-    """A cache one short must fail when the caller declared no lag."""
+    """A cache that is one short must fail when the caller expects no lag."""
     cache = KVCache(cache=_StubCache(4), name="draft", strict=True)
     cache.check(seq_len=5, expect_lag=0)  # 4 == 5-1-0, exact
     with pytest.raises(CacheInvariantError, match=r"drift\s+==\s+-1"):
@@ -55,11 +50,9 @@ def test_expect_lag_zero_rejects_a_lagging_cache() -> None:
 
 
 def test_expect_lag_one_rejects_an_exact_cache() -> None:
-    """Declaring lag=1 where the cache is exact must ALSO fail.
+    """Expecting lag=1 when the cache is exact must also fail.
 
-    The direction that proves this is equality rather than a ceiling: if a lag
-    declaration were merely permissive, an exact cache would satisfy expect_lag=1
-    and the declaration would carry no information.
+    This shows that the check is for equality and not for an upper limit.
     """
     cache = KVCache(cache=_StubCache(5), name="draft", strict=True)
     cache.check(seq_len=6, expect_lag=0)  # 5 == 6-1-0, exact
@@ -68,7 +61,7 @@ def test_expect_lag_one_rejects_an_exact_cache() -> None:
 
 
 def test_expect_lag_one_accepts_exactly_one_short() -> None:
-    """The legitimate post-full-accept state, and only that state."""
+    """The valid state after a full accept, and only that state."""
     cache = KVCache(cache=_StubCache(4), name="draft", strict=True)
     cache.check(seq_len=6, expect_lag=1)  # 4 == 6-1-1, exact
     with pytest.raises(CacheInvariantError):
@@ -76,7 +69,7 @@ def test_expect_lag_one_accepts_exactly_one_short() -> None:
 
 
 def test_crop_beyond_length_is_an_error() -> None:
-    """Cropping longer than the cache means the caller's mental model is wrong."""
+    """Cropping to more than the current length means the caller is wrong about the cache."""
     cache = KVCache.empty(strict=True)
     with pytest.raises(CacheInvariantError, match="cache holds only"):
         cache.crop(5)
@@ -95,7 +88,7 @@ def test_crop_to_negative_is_an_error() -> None:
 
 @pytest.fixture(scope="module")
 def gpt2():
-    """Small model for cache mechanics. gpt2 (124M) is enough to exercise them."""
+    """Small model for cache tests. gpt2 (124M) is enough."""
     from conftest import require_model
 
     require_model("gpt2")
@@ -116,7 +109,7 @@ def test_crop_truncates_a_real_cache(gpt2) -> None:
     cache.crop(6)
     assert cache.length == 6
 
-    # Cropping is not just a bookkeeping change: the underlying tensors shrink.
+    # Cropping shrinks the tensors, not only the length counter.
     for layer in cache.cache.layers:
         assert layer.keys.shape[-2] == 6
         assert layer.values.shape[-2] == 6
@@ -124,15 +117,13 @@ def test_crop_truncates_a_real_cache(gpt2) -> None:
 
 @pytest.mark.needs_model
 def test_rollback_then_replay_is_identical_to_never_having_drafted(gpt2) -> None:
-    """The core rollback guarantee.
+    """Rollback must leave nothing behind.
 
-    Path A: forward a prefix, speculatively forward 4 more tokens, roll back, then
-            forward the *real* continuation.
-    Path B: forward the prefix, then forward the real continuation directly.
+    Path A: forward a prefix, forward 4 draft tokens, roll back, then forward the real
+    continuation.
+    Path B: forward the prefix, then the real continuation directly.
 
-    The logits must be identical. If crop left any residue, path A would attend
-    over the discarded tokens and diverge -- which is exactly the silent
-    corruption this test exists to rule out.
+    The logits must be identical.
     """
     prefix = torch.arange(8).unsqueeze(0)
     rejected = torch.tensor([[100, 200, 300, 400]])   # drafted, then rejected
@@ -160,10 +151,9 @@ def test_rollback_then_replay_is_identical_to_never_having_drafted(gpt2) -> None
 
 @pytest.mark.needs_model
 def test_cached_decode_matches_uncached_forward(gpt2) -> None:
-    """Incremental decoding with a cache == one full forward over the sequence.
+    """Incremental decoding with a cache == one full forward pass over the sequence.
 
-    This is the assumption the whole project rests on: that a KV cache is a pure
-    optimisation with no effect on the distribution.
+    The whole project depends on the cache not changing the distribution.
     """
     ids = torch.tensor([[15496, 11, 616, 1438, 318]])  # "Hello, my name is"
 
@@ -181,7 +171,7 @@ def test_cached_decode_matches_uncached_forward(gpt2) -> None:
 
 @pytest.mark.needs_model
 def test_invariant_catches_a_missing_forward_pass(gpt2) -> None:
-    """Strict mode fires on the negative-drift error (a skipped forward pass)."""
+    """Strict mode catches a skipped forward pass (negative drift)."""
     cache = KVCache.empty(strict=True)
     ids = torch.arange(6).unsqueeze(0)
     with torch.inference_mode():
@@ -195,10 +185,9 @@ def test_invariant_catches_a_missing_forward_pass(gpt2) -> None:
 
 @pytest.mark.needs_model
 def test_invariant_catches_unrolled_back_draft(gpt2) -> None:
-    """Strict mode fires on the positive-drift error (rollback forgotten).
+    """Strict mode catches a forgotten rollback (positive drift).
 
-    This is the #1 silent-wrongness bug: draft tokens advanced the cache and were
-    never rolled back after rejection.
+    The draft tokens advanced the cache and were not rolled back after the rejection.
     """
     cache = KVCache.empty(strict=True)
     with torch.inference_mode():
@@ -222,7 +211,7 @@ def test_check_matches_detects_divergence() -> None:
 
 
 class _StubCache:
-    """Minimal stand-in exposing just get_seq_length, for the mismatch test."""
+    """Minimal stand-in with only get_seq_length, for the mismatch test."""
 
     def __init__(self, n: int) -> None:
         self._n = n

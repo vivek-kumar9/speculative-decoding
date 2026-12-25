@@ -1,23 +1,16 @@
-"""Tier 2 shadow check: prove the rolled-back KV cache is never contaminated.
+"""Tier 2 shadow check: compares the rolled-back KV cache with a clean forward pass.
 
-Reusable across machines on purpose. The Mac runs it on the dev pair (fp32); Colab
-runs it on the Qwen pair (fp16) to validate the *real* benchmark cache under the
-*real* dtype. That cross-machine use is exactly why the tolerance must be handled
-carefully.
+The Mac runs it on the dev pair (fp32). Colab runs it on the Qwen pair (fp16), which
+tests the benchmark's own cache and dtype.
 
-The tolerance tau is calibrated LIVE from the loaded target on every call and is
-never persisted. A tau measured on gpt2/fp32 (~5e-4) must never gate a Qwen/fp16 run,
-where clean per-position drift is far larger (fp16 relative epsilon ~1e-3 vs fp32's
-~1e-7). :func:`shadow_check` therefore:
+The tolerance tau is measured on the loaded target in every call and never saved for
+reuse. A tau from gpt2/fp32 (~5e-4) isn't valid for Qwen/fp16, where normal drift is
+much larger (fp16 relative epsilon ~1e-3 vs fp32's ~1e-7). :func:`shadow_check`
+therefore:
 
-  * measures the clean chunk-order floor on the loaded target, every run;
-  * records device, dtype, floor and tau into the returned provenance dict; and
-  * asserts the calibration and the tested generation ran on the same device and
-    dtype -- so a future refactor that calibrated on one model and tested on another
-    would fail loudly rather than silently reintroduce the frozen-tau trap.
-
-The self-calibration only holds if the floor is genuinely live. This module is what
-makes that checkable.
+  * measures the clean chunk-order difference (the floor) on the loaded target in every run;
+  * saves device, dtype, floor and tau in the returned dict;
+  * asserts that calibration and test ran on the same device and dtype.
 """
 
 from __future__ import annotations
@@ -45,11 +38,11 @@ def _single_pass_logits(target, seq: torch.Tensor) -> torch.Tensor:
 
 
 def _chunked_pass_logits(target, seq: torch.Tensor, chunk: int) -> torch.Tensor:
-    """Clean incremental logits in ``chunk``-sized pieces -- no rollback involved.
+    """Clean incremental logits in ``chunk``-sized pieces, with no rollback.
 
-    The gap between this and a single pass is pure kernel-accumulation-order drift,
-    the same numerics a correct rolled-back cache incurs. A rollback bug cannot
-    inflate it, which is what makes it a valid tolerance floor.
+    The difference between this and a single pass is only numerical drift, the same
+    drift a correct rolled-back cache has. A rollback bug can't change it, so it is a
+    valid base for the tolerance.
     """
     from transformers import DynamicCache
 
@@ -65,12 +58,11 @@ def _chunked_pass_logits(target, seq: torch.Tensor, chunk: int) -> torch.Tensor:
 
 
 def calibrate_tau(target, tokenizer, mask_id_floor: int, draft, calib_tokens: int = 64) -> dict[str, Any]:
-    """Measure the live clean chunk-order floor on the loaded target; tau = 20x it.
+    """Measure the clean chunk-order floor on the loaded target. tau = 20x it.
 
-    Runs one real speculative generation to get a representative committed sequence,
-    then compares token-by-token incremental logits (maximal chunking, conservative)
-    against a single pass. Returns floor, tau, and the device/dtype they were measured
-    on -- everything needed to prove the calibration was live and matched.
+    Runs one speculative generation to get a committed sequence, then compares
+    token-by-token logits with a single pass. Returns the floor, tau, and the device and
+    dtype they were measured on.
     """
     device = next(target.parameters()).device
     ids = tokenizer(CALIBRATION_PROMPT, return_tensors="pt").input_ids.to(device)
@@ -99,16 +91,15 @@ def shadow_check(
     draft, target, tokenizer, prompts: list[str], gamma: int, mask_id_floor: int,
     max_new_tokens: int = 256, seed_base: int = 0,
 ) -> dict[str, Any]:
-    """Run the per-position shadow check on ``prompts``. Returns a provenance dict.
+    """Run the per-position shadow check on ``prompts``. Returns a dict of results.
 
-    For each prompt: generate with the target recording its committed-position logits
-    (from the incremental, rolled-back cache), run one fresh single pass over the
-    final sequence, and compare per position in probability space. Every committed
-    position must sit under the live-calibrated tau; the worst is reported.
+    For each prompt: generate while recording the target's logits at each committed
+    position, run one fresh pass over the final sequence, and compare them position by
+    position in probability space. Every position must be below tau. The worst one is
+    reported.
 
-    The returned dict carries device, dtype, floor and tau -- write it to a results
-    JSON so a Colab run leaves proof it recalibrated live rather than reusing a
-    Mac number.
+    The returned dict has the device, dtype, floor and tau. Save it to a results JSON to
+    show which machine tau was measured on.
     """
     test_dev, test_dt = _device_dtype(target)
     device = next(target.parameters()).device
@@ -116,11 +107,11 @@ def shadow_check(
     calib = calibrate_tau(target, tokenizer, mask_id_floor, draft)
     tau = calib["tau"]
 
-    # The frozen-tau trap, guarded: calibration and test MUST be the same regime.
+    # Calibration and test must use the same device and dtype.
     assert calib["calibration_device"] == test_dev and calib["calibration_dtype"] == test_dt, (
         f"tau was calibrated on {calib['calibration_device']}/{calib['calibration_dtype']} "
         f"but the generation runs on {test_dev}/{test_dt}. A tau from one device/dtype "
-        "must never gate another -- this is the fp16-on-Colab trap under a new name."
+        "must never gate another."
     )
 
     per_prompt = []
@@ -158,20 +149,16 @@ def batched_shadow_check(
     draft, target, tokenizer, prompts: list[str], gamma: int, mask_id_floor: int,
     max_new_tokens: int = 128, inject_fault_row: int | None = None,
 ) -> dict[str, Any]:
-    """Per-row shadow check for the batched decoder -- proves no cross-row leakage.
+    """Shadow check per row for the batched decoder, to rule out leakage between rows.
 
-    Runs the batched decoder over ``prompts`` recording each row's committed-position
-    target logits (from the batched, left-padded, rolled-back cache), then for EACH
-    row runs a clean single-sequence pass over that row's committed tokens and compares
-    per position at the live-calibrated tau. If the batch dimension leaked state (bad
-    attention masking, a cache gather that mixed rows), a row's batched-recorded logits
-    would differ from its clean single-pass and the check fires.
+    Runs the batched decoder over ``prompts`` and records each row's target logits.
+    Then, for each row, runs a clean single-sequence pass over its committed tokens and
+    compares position by position. If a masking or cache bug mixed rows, that row's
+    logits would differ from its clean pass.
 
-    ``inject_fault_row``: the localisation control. For that one row, the clean pass is
-    run over a sequence with one committed token corrupted at an interior rejection
-    boundary; the check must show that row breaking at the boundary while every OTHER
-    row stays clean -- proving the per-row resolution and that no state smears across
-    the batch.
+    ``inject_fault_row`` is a control. For that row, the clean pass uses a sequence with
+    one token corrupted at an interior rejection boundary. The check must show that row
+    breaking at the boundary and every other row staying clean.
     """
     from .baseline import DecodeConfig
     from .seeding import make_generator
@@ -218,7 +205,7 @@ def batched_shadow_check(
 
             if inject_fault_row == b:
                 m = E // 2
-                # the corrupted token is at emitted index m; the fault surfaces at m+1.
+                # The corrupted token is at emitted index m, so the fault shows at m+1.
                 fault_localised = {
                     "row": b, "clean_before_fault": per_pos[:m + 1].max().item() < tau,
                     "breaks_after_fault": (m + 1 < E and per_pos[m + 1].item() > tau),

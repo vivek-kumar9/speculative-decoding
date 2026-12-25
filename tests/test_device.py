@@ -1,9 +1,7 @@
-"""Device abstraction tests.
+"""Device tests.
 
-The load-bearing claim here is not that ``resolve_device`` returns the right
-string -- it is that a benchmark run on the wrong hardware *cannot quietly become
-a README number*. The publishability flag is the mechanism, so it is tested like a
-safety interlock rather than a convenience.
+The main point is that a benchmark run on the wrong hardware can't end up as a README
+number. The publishable flag prevents that, so it is tested here.
 """
 
 from __future__ import annotations
@@ -40,10 +38,10 @@ def test_unknown_device_is_rejected() -> None:
 
 
 def test_unavailable_device_raises_rather_than_downgrading() -> None:
-    """An explicit request for absent hardware must fail loudly.
+    """Asking for hardware that isn't there must fail.
 
-    Silently falling back to CPU is how a 'T4 benchmark' ends up being a CPU
-    benchmark that nobody notices until the numbers are already in a README.
+    Falling back to CPU could turn a 'T4 benchmark' into a CPU benchmark without anyone
+    noticing.
     """
     if not torch.cuda.is_available():
         with pytest.raises(RuntimeError, match="CUDA is not available"):
@@ -59,7 +57,7 @@ def test_sync_is_a_noop_on_cpu() -> None:
 
 
 # --------------------------------------------------------------------------
-# Publishability -- the interlock
+# The publishable flag
 # --------------------------------------------------------------------------
 
 
@@ -75,7 +73,7 @@ def test_warn_returns_false_and_warns_on_cpu() -> None:
 
 
 def test_device_report_stamps_publishable_false_on_cpu() -> None:
-    """Every results JSON carries this flag; a CPU run must be tagged false."""
+    """Every results JSON has this flag, and a CPU run must be tagged false."""
     report = device_report("cpu").to_dict()
     assert report["publishable"] is False
     assert report["device"] == "cpu"
@@ -98,7 +96,7 @@ def test_auto_dtype_is_fp32_off_cuda() -> None:
 
 
 def test_fp16_on_cpu_is_rejected() -> None:
-    """fp16 CPU kernels differ in accumulation; refuse rather than mislead."""
+    """fp16 on CPU accumulates differently, so it is refused."""
     with pytest.raises(ValueError, match="fp16 on CPU"):
         resolve_dtype("fp16", torch.device("cpu"))
 

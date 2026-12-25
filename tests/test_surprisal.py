@@ -1,10 +1,8 @@
-"""Methodology validation for the contamination probe, on the Mac with gpt2.
+"""Tests for the contamination probe, on the Mac with gpt2.
 
-The definitive per-domain memorization numbers come from the Qwen target on Colab
-(it does not fit on the 8GB dev machine). What the Mac validates is that the
-*instrument* works: text a model has surely memorised must score lower per-token
-surprisal than surely-unseen text. If that basic separation does not hold, the probe
-cannot detect memorization on Qwen either.
+The final numbers per domain come from the Qwen target on Colab, which doesn't fit on
+the 8GB dev machine. These tests check the method: text the model has memorised must
+score lower surprisal than text it can't have seen.
 """
 
 from __future__ import annotations
@@ -16,11 +14,10 @@ import json
 
 from specdec.surprisal import probe_all, probe_domain, sequence_surprisal
 
-# The exact keys scripts/colab_run_all.py::stage_surprisal reads out of probe_all's
-# return dict. This is the cross-component contract that reached Colab unenforced: the
-# stage read `anchor_unseen_surprisal_nats` / `below_unseen_anchor_nats` from an OLD
-# probe_all that no longer returns them. Pin it here so a rename on either side fails
-# on the Mac, not mid-session. Keep in sync with stage_surprisal.
+# The keys that scripts/colab_run_all.py::stage_surprisal reads from the dict returned
+# by probe_all. That stage once read two old keys (`anchor_unseen_surprisal_nats` and
+# `below_unseen_anchor_nats`) that probe_all no longer returned, and it only failed on
+# Colab. Keep this list in sync with stage_surprisal.
 STAGE_SURPRISAL_TOPLEVEL_KEYS = {"by_domain"}
 STAGE_SURPRISAL_PERDOMAIN_KEYS = {
     "prompt_mean_surprisal_nats",
@@ -42,7 +39,7 @@ def gpt2():
     return model.eval(), tok
 
 
-# Text gpt2 has surely seen many times (canonical / high-frequency web text).
+# Text gpt2 has seen many times.
 SURELY_MEMORISED = [
     "To be, or not to be, that is the question:",
     "In the beginning God created the heaven and the earth.",
@@ -50,7 +47,7 @@ SURELY_MEMORISED = [
     "Four score and seven years ago our fathers brought forth on this continent",
 ]
 
-# Surely-unseen text: freshly randomised structure that cannot have been in any crawl.
+# Made-up text that can't have been in any crawl.
 SURELY_UNSEEN = [
     "The zqxvled marmot recalibrated 47 turquoise abacuses beneath the humming",
     "Wednesday's plebiscite tallied 8123 fractious newts against 22 lukewarm",
@@ -61,21 +58,17 @@ SURELY_UNSEEN = [
 
 @pytest.mark.needs_model
 def test_memorised_text_scores_lower_surprisal_than_unseen(gpt2) -> None:
-    """The core instrument check: memorised << unseen in per-token surprisal.
-
-    If this separation fails, the probe is not measuring what it claims and its
-    Qwen numbers would be meaningless.
-    """
+    """Memorised text must score clearly lower than unseen text."""
     model, tok = gpt2
     mem = [sequence_surprisal(model, tok, t) for t in SURELY_MEMORISED]
     uns = [sequence_surprisal(model, tok, t) for t in SURELY_UNSEEN]
     mean_mem = sum(mem) / len(mem)
     mean_uns = sum(uns) / len(uns)
     assert mean_mem < mean_uns, (
-        f"memorised surprisal {mean_mem:.2f} not below unseen {mean_uns:.2f} nats -- "
+        f"memorised surprisal {mean_mem:.2f} not below unseen {mean_uns:.2f} nats: "
         "the probe cannot detect memorization"
     )
-    # And the gap should be substantial, not marginal.
+    # The gap should also be large.
     assert mean_uns - mean_mem > 1.0, (
         f"separation only {mean_uns - mean_mem:.2f} nats; too weak to be a probe"
     )
@@ -83,10 +76,9 @@ def test_memorised_text_scores_lower_surprisal_than_unseen(gpt2) -> None:
 
 @pytest.mark.needs_model
 def test_probe_domain_reports_negative_delta_for_memorised_prompts(gpt2) -> None:
-    """within_source_delta must go clearly negative when the prompts are memorised.
+    """within_source_delta must be clearly negative when the prompts are memorised.
 
-    Simulates the memorized case: prompt set = surely-memorised text, held-out =
-    surely-unseen. The probe must report a negative within-source delta.
+    Here the prompt set is memorised text and the held-out set is unseen.
     """
     model, tok = gpt2
     res = probe_domain(model, tok, SURELY_MEMORISED, SURELY_UNSEEN, domain="synthetic")
@@ -97,14 +89,13 @@ def test_probe_domain_reports_negative_delta_for_memorised_prompts(gpt2) -> None
 
 @pytest.mark.needs_model
 def test_probe_domain_reports_near_zero_delta_for_matched_unseen(gpt2) -> None:
-    """When prompt and held-out are both unseen and same-register, delta ~ 0.
+    """When prompts and held-out are both unseen and similar in style, delta ~ 0.
 
-    This is the clean case (math/code on Qwen): both surely unseen, so the probe
-    must NOT falsely flag memorization.
+    This is the case for math and code on Qwen. The probe must not report memorisation.
     """
     model, tok = gpt2
     half = len(SURELY_UNSEEN) // 2
-    # Split unseen text into two same-register halves; neither is memorised.
+    # Two halves of unseen text in the same style.
     extra_unseen = [
         "A wobbling 1471 penguins negotiated 3 clandestine waffle treaties nightly",
         "The flumoxed 55 barristers juggled 900 phosphorescent kumquats absentmindedly",
@@ -120,13 +111,10 @@ def test_probe_domain_reports_near_zero_delta_for_matched_unseen(gpt2) -> None:
 
 @pytest.mark.needs_model
 def test_probe_all_schema_matches_stage_surprisal(gpt2, tmp_path) -> None:
-    """probe_all must return exactly the keys stage_surprisal reads -- the contract.
+    """probe_all must return exactly the keys that stage_surprisal reads.
 
-    Uses a tiny synthetic prompts dir so it is fast and independent of the real sets.
-    If probe_all or stage_surprisal renames a key, this fails here on the Mac with a
-    clear list of the missing names, instead of a KeyError mid-Colab-session (the
-    device-bug lesson: two machines exercise different paths, so the contract between
-    components must be pinned by a test, not by a run).
+    Uses a tiny synthetic prompts dir, so it is fast. If either side renames a key, this
+    fails on the Mac and lists the missing names.
     """
     model, tok = gpt2
     for d in ("prose", "code", "math", "chat"):
@@ -134,7 +122,7 @@ def test_probe_all_schema_matches_stage_surprisal(gpt2, tmp_path) -> None:
             "\n".join(json.dumps({"text": f"{d} sample sentence number {i} goes here"}) for i in range(3)))
         (tmp_path / f"{d}_holdout.jsonl").write_text(
             "\n".join(json.dumps({"text": f"{d} held-out sentence {i} goes here"}) for i in range(3)))
-    # Only the pre-release domains have a same-domain post-release reference.
+    # Only the pre-release domains have a post-release reference.
     for d in ("prose", "chat"):
         (tmp_path / f"{d}_ref_post.jsonl").write_text(
             "\n".join(json.dumps({"text": f"{d} unseen reference sentence {i} here"}) for i in range(3)))
@@ -143,7 +131,7 @@ def test_probe_all_schema_matches_stage_surprisal(gpt2, tmp_path) -> None:
 
     missing_top = STAGE_SURPRISAL_TOPLEVEL_KEYS - out.keys()
     assert not missing_top, f"probe_all missing top-level keys stage_surprisal reads: {missing_top}"
-    # The stale keys that crashed Cell C must NOT be expected any more.
+    # The old keys must not be expected any more.
     assert "anchor_unseen_surprisal_nats" not in STAGE_SURPRISAL_TOPLEVEL_KEYS
     for d, v in out["by_domain"].items():
         missing = STAGE_SURPRISAL_PERDOMAIN_KEYS - v.keys()

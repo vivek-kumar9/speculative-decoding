@@ -22,14 +22,10 @@
   var : obs 3.6549 vs geom 3.8446  (ratio 0.951)
 DONE
 
-Provenance: dev pair (distilgpt2 -> gpt2, fp32, sdpa, CPU), 8 prompts x 128 tokens,
-temperature=1.0, M1 MacBook Air. "publishable": false -- contains NO timing; the
-columns are probabilities and counts, which are hardware-independent.
+Setup: dev pair (distilgpt2 -> gpt2, fp32, sdpa, CPU), 8 prompts x 128 tokens,
+temperature=1.0, M1 MacBook Air. "publishable": false, contains no timing.
 
-READ THIS BEFORE CITING: this does NOT show over-dispersion, and it does not
-refute it either. n~400 iterations gives SE(var ratio) ~ sqrt(2/n) ~ 7%, so ratios
-of 0.992 and 0.951 are both statistically indistinguishable from 1.0. The
-comparison lacks power below ~10%. Additionally the dev pair is DISTILLED
-(distilgpt2 from gpt2), so it is unusually well-aligned by construction and is the
-least likely pair to show autocorrelation effects. The real question is Qwen at
-benchmark scale, with far more iterations -- Phase 6.
+Note: this neither shows nor rules out over-dispersion. With ~400 iterations,
+SE(var ratio) ~ sqrt(2/n) ~ 7%, so ratios of 0.992 and 0.951 can't be told apart
+from 1.0. distilgpt2 is also distilled from gpt2, so this pair is the least likely
+to show autocorrelation. It still has to be tested on Qwen with more iterations.

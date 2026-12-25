@@ -1,28 +1,21 @@
-"""One Colab entry point for every volume-generation task, behind --stage.
+"""One Colab script for everything that needs a lot of generation, selected with --stage.
 
-Run ONE cell, pick a stage. Replaces the separate padding / VRAM / hazard cells so
-the benchmark machine needs a single paste.
+  python scripts/colab_run_all.py --stage env       # versions, GPU, runtime tag
+  python scripts/colab_run_all.py --stage padding   # vocab-padding mass + KV/token
+  python scripts/colab_run_all.py --stage shadow    # Tier 2 shadow check on Qwen fp16
+  python scripts/colab_run_all.py --stage surprisal # memorisation probe per domain
+  python scripts/colab_run_all.py --stage hazard    # dispersion study, ~200 prompts
+  python scripts/colab_run_all.py --stage all
 
-    python scripts/colab_run_all.py --stage env       # versions, GPU, runtime tag
-    python scripts/colab_run_all.py --stage padding   # vocab-padding mass + KV/token
-    python scripts/colab_run_all.py --stage shadow    # Tier 2 shadow check on Qwen fp16
-    python scripts/colab_run_all.py --stage surprisal # per-domain memorization probe
-    python scripts/colab_run_all.py --stage hazard    # dispersion study, ~200 prompts
-    python scripts/colab_run_all.py --stage all
-
-The shadow stage recalibrates tau LIVE on Qwen/fp16 (never the Mac's fp32 value) and
-records the device/dtype it measured on -- the fp16-on-Colab trap is guarded, not
-assumed. It is not a distribution study (it is exact), so it is not tagged as one.
+The shadow stage measures tau on Qwen/fp16 and saves the device and dtype it was
+measured on. The Mac's fp32 value isn't valid here.
 
 Every stage records COLAB_RELEASE_TAG and writes JSON under results/. Distribution
-studies run in fp32 (trivially small for these models) so their numerics stay
-comparable to the Mac -- no fp16 confound in a study about distributions. They are
-tagged {"kind": "distribution_study", "timing": false}: publishable is a claim about
-*timing*, and does not apply to a token-count study.
+studies run in fp32, so their numbers can be compared with the Mac. They are tagged
+{"kind": "distribution_study", "timing": false}, because "publishable" is only about
+timing.
 
-Why this is not the benchmark harness. Timing numbers come from benchmarks/run_bench.py
-with its warmup / interleaving / sync discipline. This script is for the correctness
-and distribution work that needs a GPU only for generation volume, never for latency.
+Timing numbers come from benchmarks/run_bench.py and not from this script.
 """
 
 from __future__ import annotations
@@ -57,7 +50,7 @@ def stage_env() -> dict:
     print(json.dumps(e, indent=2))
     if e["transformers"] != "4.57.6":
         print(f"\n!! transformers is {e['transformers']}, expected 4.57.6. Restart the "
-              "runtime after installing (see colab_bootstrap.py) -- sys.modules keeps "
+              "runtime after installing (see colab_bootstrap.py). sys.modules keeps "
               "the preinstalled version otherwise.")
     if e["capability"] and tuple(e["capability"]) != (7, 5):
         print(f"!! capability {e['capability']} != (7,5): not the T4 the README records.")
@@ -118,8 +111,9 @@ def stage_padding() -> dict:
 def stage_hazard(n_prompts: int = 200, gammas=(4, 6)) -> dict:
     """Hazard / dispersion study on the benchmark pair, ~200 prompt clusters.
 
-    fp32 for comparability with the Mac's dev-pair study. max_iterations mode so no
-    iteration is budget-clamped. This supersedes the PRELIMINARY G=12 Mac run.
+    fp32, to compare with the dev-pair study on the Mac. Uses max_iterations, so no
+    iteration is clamped by the token budget. This replaces the preliminary Mac run with
+    12 prompts.
     """
     import torch
 
@@ -177,12 +171,10 @@ def stage_hazard(n_prompts: int = 200, gammas=(4, 6)) -> dict:
 
 
 def stage_shadow(gammas=(1, 4)) -> dict:
-    """Tier 2 shadow check on the REAL benchmark pair (Qwen, fp16, T4).
+    """Tier 2 shadow check on the benchmark pair (Qwen, fp16, T4).
 
-    The Mac runs the shadow check on gpt2/fp32; this runs it on Qwen/fp16 to validate
-    the actual benchmark cache under the actual dtype. tau is calibrated LIVE here --
-    never the Mac's fp32 value -- and the provenance JSON records the device and dtype
-    it was measured on, so the recalibration is provable rather than assumed.
+    The Mac runs this check on gpt2/fp32. This tests the benchmark's own cache and
+    dtype. tau is measured here, and the JSON records the device and dtype.
     """
     sys.path.insert(0, str(RESULTS.parent))
     from specdec.models import load_pair
@@ -208,8 +200,8 @@ def stage_shadow(gammas=(1, 4)) -> dict:
             raise AssertionError(f"Qwen single-row shadow FAILED at gamma={g}: "
                                  f"worst {prov['worst_softmax_diff']:.2e} >= tau {prov['tau']:.2e}")
 
-        # Per-row BATCHED shadow + localisation control: proves the ragged-acceptance
-        # batched decoder does not leak state across the batch on real Qwen fp16.
+        # Batched shadow check per row, with the fault control: checks that the batched
+        # decoder doesn't mix rows on Qwen fp16.
         bprov = batched_shadow_check(pair.draft, pair.target, pair.tokenizer, prompts,
                                      gamma=g, mask_id_floor=pair.mask_id_floor,
                                      max_new_tokens=128, inject_fault_row=1)
@@ -220,19 +212,17 @@ def stage_shadow(gammas=(1, 4)) -> dict:
               f"{loc.get('breaks_after_fault')}")
         if not (bprov["passed"] and loc.get("clean_before_fault") and loc.get("breaks_after_fault")):
             raise AssertionError(f"Qwen BATCHED shadow/localisation FAILED at gamma={g}: "
-                                 "cross-row leakage on fp16 -- the batch ablation would be void.")
+                                 "cross-row leakage on fp16, so the batch ablation would not be valid.")
     (RESULTS / "shadow_check_qwen_colab.json").write_text(json.dumps(out, indent=2))
     return out
 
 
 def stage_surprisal() -> dict:
-    """Contamination probe on the REAL Qwen target: per-domain memorization.
+    """Contamination probe on the Qwen target: memorisation per domain.
 
-    The definitive per-domain surprisal numbers -- the ones that say whether the
-    alpha-vs-domain ablation is confounded by memorization -- require the Qwen 3B
-    target, which does not fit on the 8GB dev machine. So they run here. This is a
-    scoring pass (one forward per prompt), NOT a generation sweep, and produces no
-    alpha/speedup -- it is a data-set diagnostic, not a benchmark.
+    These numbers show whether memorisation affects the alpha vs domain comparison. They
+    need the Qwen 3B target, which doesn't fit on the 8GB dev machine. This only scores
+    text (one forward pass per prompt) and gives no alpha or speedup numbers.
     """
     import torch
 
@@ -241,23 +231,23 @@ def stage_surprisal() -> dict:
     from specdec.surprisal import probe_all
 
     pair = load_pair("bench-t4")
-    pair.target = pair.target.float()          # fp32 scoring; comparable to the Mac demo
+    pair.target = pair.target.float()  # fp32, to compare with the Mac
     out = {"kind": "contamination_probe", "timing": False, "model": "Qwen2.5-3B-Instruct",
            "colab_release_tag": os.environ.get("COLAB_RELEASE_TAG"), **_env(),
            **probe_all(pair.target, pair.tokenizer, RESULTS.parent / "benchmarks" / "prompts")}
 
-    # The headline metric is vs_matched_unseen_delta (prompt vs SAME-DOMAIN post-release
-    # anchor); << 0 flags whole-source memorisation. math/code have no anchor (their
-    # prompts are already post-release/unseen), so they report within_source_delta only.
-    # probe_strength rides on each row -- read it before trusting a delta (prose is a
-    # gross-memorisation tripwire only, its weak-unseen guarantee documented).
+    # The main metric is vs_matched_unseen_delta (prompts vs post-release text of the
+    # same domain). << 0 means the source is memorised. math and code are post-release
+    # already, so they only have within_source_delta. Read probe_strength before using a
+    # delta: the prose reference is only weakly guaranteed to be unseen, so it can only
+    # detect heavy memorisation.
     print("per-domain contamination probe (same-domain post-release anchor):")
     for d, v in out["by_domain"].items():
         delta = v["vs_matched_unseen_delta_nats"]
         has_anchor = delta == delta   # not NaN -> a post-release reference exists
         line = f"{d:6s} prompt={v['prompt_mean_surprisal_nats']:.2f}"
         if has_anchor:
-            flag = " <-- FLAG: well below same-domain unseen (memorisation)" if delta < -0.5 else ""
+            flag = " <- FLAG: well below unseen text of the same domain (memorisation)" if delta < -0.5 else ""
             line += (f" matched_unseen={v['matched_unseen_mean_surprisal_nats']:.2f} "
                      f"vs_matched_delta={delta:+.2f}{flag}")
         else:
@@ -282,9 +272,9 @@ def _load_prompts(n: int) -> list[str]:
                     prompts.append(json.loads(line)["text"])
     if not prompts:
         raise FileNotFoundError(
-            f"no prompts under {base}. benchmarks/prompts/*.jsonl must exist -- "
-            "the hazard study needs ~200 clusters, and 12 is not enough (the Mac run "
-            "was PRELIMINARY for exactly this reason)."
+            f"no prompts under {base}. benchmarks/prompts/*.jsonl must exist. "
+            "The hazard study needs ~200 clusters, and 12 is not enough (the Mac run "
+            "was preliminary for this reason)."
         )
     return prompts[:n]
 

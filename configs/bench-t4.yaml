@@ -1,21 +1,19 @@
-# Benchmark config. Colab free tier, NVIDIA T4 16GB. TIMING NUMBERS COME FROM HERE.
+# Benchmark config for the Colab free tier (NVIDIA T4 16GB). All timing numbers come
+# from this config.
 #
 # ~7GB total in fp16, leaving headroom for the KV cache at batch 8. A 7B target
-# would be ~14GB and OOMs on a T4 once the cache grows.
+# would be ~14GB and run out of memory on a T4 once the cache grows.
 name: bench-t4
 draft_model: Qwen/Qwen2.5-0.5B-Instruct
 target_model: Qwen/Qwen2.5-3B-Instruct
 dtype: fp16
 device: cuda
 seed: 1234
-# Explicit, never the library default: eager vs sdpa materially changes tokens/sec,
-# and transformers picks the default from what happens to be installed -- so an
-# unrecorded default can move between two runs of the same benchmark. The resolved
-# value is asserted at load and recorded into every results JSON.
-# Not flash_attention_2: the T4 is Turing (SM 7.5); FA2 needs Ampere (SM 8.0+).
+# Set explicitly, because eager and sdpa run at different speeds and the transformers
+# default depends on what is installed. Checked at load and saved in every results JSON.
+# Not flash_attention_2: the T4 is Turing (SM 7.5) and FA2 needs Ampere (SM 8.0+).
 attn_implementation: sdpa
-# Batch ablation. B<=8 was under-scoped: GQA makes the KV cache tiny, so the T4 has
-# far more headroom than an MHA intuition suggests.
+# Batch ablation. GQA makes the KV cache small, so the T4 can go well past B=8.
 #
 # Computed from the configs (2 * n_kv * head_dim * layers * 2 bytes, K and V, fp16):
 #   draft  Qwen2.5-0.5B: 14 attn / 2 kv (GQA 1:7),  head_dim 64,  24 layers -> 12 KB/token
@@ -24,13 +22,12 @@ attn_implementation: sdpa
 #
 # Against ~7.8GB free after load (measured on the T4), at L=1024:
 #   B=8 -> 0.38GB, B=16 -> 0.75GB, B=32 -> 1.5GB, B=64 -> 3.0GB.
-# So B=32 is comfortable and B=64 would fit. Stopping at 8 risks reporting a curve
-# that is still declining at its right edge; a curve that visibly FLATTENS is a far
-# stronger claim, since the decay is the headline finding.
+# So B=32 fits easily and B=64 would fit too. At B=8 the speedup curve may still be
+# falling, and larger batches show where it flattens.
 batch_sizes: [1, 2, 4, 8, 16, 32]
 
 notes: >
   Benchmark pair for the T4. Ungated. Every timing number in the README comes
-  from this config. NOT YET RUN -- see results/ for what has actually executed.
+  from this config. Not run yet. See results/ for what has been run.
   Vocab is padded (151665 real tokens -> 151936 rows): mask_id_floor is derived
   from the tokenizer at load and applied identically to draft and target.

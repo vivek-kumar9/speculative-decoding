@@ -1,16 +1,11 @@
-"""Validate the dispersion machinery against known ground truth.
+"""Tests for the dispersion code on data where the answer is known.
 
-A hazard test that cannot detect frailty it was handed on a plate is worthless, so
-these tests build data with the answer known in advance:
+  * constant hazard: the test must not reject, and alpha_k must be flat;
+  * rising hazard: the test must reject, and the trend CI must exclude 0;
+  * a mixture across prompts: between-prompt SD must be large while the within-prompt hazard stays flat.
 
-  * constant hazard  -> the test must NOT reject, and alpha_k must be flat;
-  * rising hazard    -> the test MUST reject, and the trend CI must exclude 0;
-  * a mixture across prompts -> between-prompt SD must be large while the
-    within-prompt hazard stays flat (that is the decomposition earning its keep).
-
-The last case is the one that matters most: a mixture of geometrics is
-over-dispersed *by construction*, so a pooled variance test would flag it as
-autocorrelation. The decomposition must not.
+The last case matters most. A mixture of geometrics is always over-dispersed, so a
+pooled variance test would report it as autocorrelation. The decomposition must not.
 """
 
 from __future__ import annotations
@@ -60,7 +55,7 @@ def test_split_clamped_partitions_correctly() -> None:
 
 
 def test_hazard_refuses_clamped_iterations() -> None:
-    """Silently including them is the bug; refusing is the point."""
+    """Clamped iterations must be refused, not included."""
     recs = [
         IterationRecord(this_gamma=4, n_accepted=1),
         IterationRecord(this_gamma=1, n_accepted=1),
@@ -70,11 +65,10 @@ def test_hazard_refuses_clamped_iterations() -> None:
 
 
 def test_clamped_iterations_bias_the_mean_downward() -> None:
-    """Demonstrates WHY they are excluded, rather than asserting it in prose.
+    """Shows why they are excluded.
 
-    Clamped iterations cannot emit gamma+1 tokens, so they drag the mean and the
-    full-accept rate down -- the exact direction of the false negative that made
-    the first over-dispersion report wrong.
+    Clamped iterations can't emit gamma+1 tokens, so they pull the mean and the
+    full-accept rate down. This is what made the first over-dispersion report wrong.
     """
     rng = random.Random(0)
     clean = _simulate(lambda k: 0.8, gamma=6, n=4000, rng=rng)
@@ -87,12 +81,12 @@ def test_clamped_iterations_bias_the_mean_downward() -> None:
 
 
 # --------------------------------------------------------------------------
-# The hazard test: does it detect what it must?
+# The hazard test
 # --------------------------------------------------------------------------
 
 
 def test_constant_hazard_is_not_rejected() -> None:
-    """Genuine i.i.d. acceptance must survive the test."""
+    """Real i.i.d. acceptance must pass the test."""
     rng = random.Random(1)
     recs = _simulate(lambda k: 0.7, gamma=6, n=20000, rng=rng)
     bins = hazard_profile(recs, gamma=6)
@@ -103,27 +97,27 @@ def test_constant_hazard_is_not_rejected() -> None:
 
 
 def test_rising_hazard_is_detected() -> None:
-    """Survivorship must be caught. If not, the instrument is useless."""
+    """A rising hazard must be detected."""
     rng = random.Random(2)
     recs = _simulate(lambda k: 0.5 + 0.06 * k, gamma=6, n=20000, rng=rng)
     bins = hazard_profile(recs, gamma=6)
     stat, _, p = constant_hazard_chi2(bins)
-    assert p < 1e-6, f"rising hazard NOT detected (p={p:.4g}, chi2={stat:.1f})"
+    assert p < 1e-6, f"rising hazard not detected (p={p:.4g}, chi2={stat:.1f})"
     assert bins[-1].alpha_k > bins[0].alpha_k
 
 
 def test_hazard_test_beats_the_variance_ratio_it_replaced() -> None:
-    """The reason for switching instruments, made concrete.
+    """Why the hazard test is used and not the variance ratio.
 
-    A mildly rising hazard leaves the variance ratio well within noise at this
-    sample size while the hazard test rejects decisively. That gap is why a
-    variance ratio produced a false negative on the real data.
+    With a mildly rising hazard, the variance ratio stays within noise at this sample
+    size, while the hazard test clearly rejects. This is why the variance ratio missed
+    the effect on the real data.
     """
     rng = random.Random(3)
     n = 4000
     recs = _simulate(lambda k: 0.6 + 0.03 * k, gamma=6, n=n, rng=rng)
 
-    # What the old instrument would have said.
+    # The variance ratio.
     lengths = [r.emitted for r in recs]
     mean = sum(lengths) / n
     var_obs = sum((x - mean) ** 2 for x in lengths) / (n - 1)
@@ -133,7 +127,7 @@ def test_hazard_test_beats_the_variance_ratio_it_replaced() -> None:
     _, var_pred = accepted_length_dispersion(_alpha_of(recs), 6)
     var_ratio = var_obs / var_pred
 
-    # What the new one says.
+    # The hazard test.
     _, _, p = constant_hazard_chi2(hazard_profile(recs, gamma=6))
 
     assert p < 0.01, f"hazard test failed to detect the effect (p={p:.4g})"
@@ -143,7 +137,7 @@ def test_hazard_test_beats_the_variance_ratio_it_replaced() -> None:
 
 
 def test_full_accept_excess_detects_frailty() -> None:
-    """p_hat_gamma > alpha_hat^gamma under rising hazard -- the one bit, measured."""
+    """p_hat_gamma > alpha_hat^gamma under a rising hazard."""
     rng = random.Random(4)
     flat = _simulate(lambda k: 0.7, gamma=6, n=20000, rng=rng)
     rising = _simulate(lambda k: 0.5 + 0.06 * k, gamma=6, n=20000, rng=rng)
@@ -158,12 +152,10 @@ def test_full_accept_excess_detects_frailty() -> None:
 
 
 def test_mixture_across_prompts_is_not_mistaken_for_autocorrelation() -> None:
-    """THE decomposition test.
+    """Prompts differ in alpha, but the hazard within each one is constant.
 
-    Prompts differ in alpha but each has a genuinely constant hazard. A pooled
-    variance test would call this over-dispersion (a mixture of geometrics is
-    over-dispersed by construction) and imply autocorrelation. The decomposition
-    must instead report: flat hazard, large between-prompt SD.
+    A pooled variance test would call this over-dispersion and suggest autocorrelation.
+    The decomposition must report a flat hazard and a large between-prompt SD.
     """
     rng = random.Random(5)
     alphas = [0.4, 0.55, 0.7, 0.85, 0.9, 0.5, 0.65, 0.8]
@@ -175,8 +167,8 @@ def test_mixture_across_prompts_is_not_mistaken_for_autocorrelation() -> None:
         f"between-prompt SD {d.between_prompt_sd:.3f} should be large: alphas span "
         "0.4-0.9"
     )
-    # Within prompts the hazard is constant by construction, so the trend CI must
-    # straddle 0 -- no autocorrelation to find.
+    # The hazard within prompts is constant by construction, so the trend CI must
+    # include 0.
     assert d.trend_lo < 0 < d.trend_hi, (
         f"trend CI [{d.trend_lo:.3f}, {d.trend_hi:.3f}] excluded 0: the mixture was "
         "misread as within-prompt survivorship"
@@ -185,7 +177,7 @@ def test_mixture_across_prompts_is_not_mistaken_for_autocorrelation() -> None:
 
 
 def test_within_prompt_survivorship_is_detected_despite_homogeneous_prompts() -> None:
-    """The complement: identical prompts, rising hazard. Trend CI must exclude 0."""
+    """The opposite case: identical prompts, rising hazard. The trend CI must exclude 0."""
     rng = random.Random(6)
     clusters = [
         _simulate(lambda k: 0.5 + 0.06 * k, gamma=6, n=1500, rng=rng) for _ in range(8)
@@ -199,11 +191,11 @@ def test_within_prompt_survivorship_is_detected_despite_homogeneous_prompts() ->
 
 
 def test_cluster_bootstrap_ci_is_wider_than_naive_binomial() -> None:
-    """Clustering must actually widen intervals, or it is decoration.
+    """Clustering must make the intervals wider.
 
-    sqrt(2/n) on n iterations assumes an independence we do not have. With strong
-    between-prompt heterogeneity the cluster interval should be visibly wider than
-    a naive binomial one computed on the same pooled sample.
+    sqrt(2/n) on n iterations assumes independence. With large differences between
+    prompts, the cluster interval should be clearly wider than a binomial one on the
+    same pooled sample.
     """
     rng = random.Random(7)
     alphas = [0.35, 0.5, 0.65, 0.8, 0.95, 0.45, 0.6, 0.75]

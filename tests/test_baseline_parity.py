@@ -1,18 +1,12 @@
-"""Phase 1 gate: our baseline decoder must match ``model.generate()`` exactly.
+"""The baseline decoder must match ``model.generate()`` exactly.
 
-The baseline is the reference the speculative path is checked against and the
-denominator of every speedup number. If it is subtly wrong -- an off-by-one in the
-cache priming, a position id drift, a transform applied in the wrong order -- then
-every downstream result inherits the error, and the equivalence test would happily
-certify speculative decoding as matching a broken baseline.
+The baseline is the reference for speculative decoding and the denominator of every
+speedup number. If it had a bug (cache priming off by one, wrong position ids,
+transforms in the wrong order), the equivalence test would compare against wrong output
+and still pass. So it is checked against HuggingFace's own ``generate()``. Greedy
+decoding is deterministic, so the two outputs can be compared token by token.
 
-So it is checked against an implementation nobody can accuse us of having tuned:
-HuggingFace's own ``generate()``. Greedy decoding is used because it is a
-*deterministic* function of the model, which makes "identical" a testable claim
-rather than a distributional one.
-
-Note this is the only place ``generate()`` is permitted outside the Phase 6
-cross-check. It is a test oracle here, never part of the implementation.
+``generate()`` is only used for checking here and never in the implementation.
 """
 
 from __future__ import annotations
@@ -22,9 +16,8 @@ import torch
 
 from specdec.baseline import DecodeConfig, generate_baseline
 
-# Deliberately varied: short and long, prose and code and dialogue. A cache
-# off-by-one often only shows up at particular prompt lengths, so a set of
-# same-shaped prompts would be a weak test.
+# Different lengths and types of text, because a cache off-by-one can show up only at
+# certain prompt lengths.
 PROMPTS = [
     "The capital of France is",
     "In a hole in the ground there lived a hobbit. Not a nasty, dirty, wet hole",
@@ -51,11 +44,11 @@ def gpt2_small():
 
 
 def _hf_greedy(model, ids: torch.Tensor, max_new_tokens: int, pad_id: int) -> torch.Tensor:
-    """HF's greedy path, with sampling and all default processors disabled.
+    """HF greedy decoding, with sampling and all default processors turned off.
 
-    ``do_sample=False`` alone is not enough: a model's ``generation_config`` can
-    carry defaults (repetition penalty, min_length, bad_words) that silently alter
-    the sequence. We pin the ones that would.
+    ``do_sample=False`` isn't enough, because a model's ``generation_config`` can have
+    defaults (repetition penalty, min_length, bad_words) that change the output. Those
+    are set here.
     """
     with torch.inference_mode():
         return model.generate(
@@ -102,7 +95,7 @@ def test_greedy_matches_hf_generate(gpt2_small, prompt: str) -> None:
 
 @pytest.mark.needs_model
 def test_greedy_matches_hf_generate_long_generation(gpt2_small) -> None:
-    """A longer run: cache drift compounds, so it shows up over more steps."""
+    """A longer run, since cache drift builds up over more steps."""
     model, tok = gpt2_small
     ids = tok("The history of the Roman Empire began", return_tensors="pt").input_ids
     max_new = 96
@@ -119,7 +112,7 @@ def test_greedy_matches_hf_generate_long_generation(gpt2_small) -> None:
 
 @pytest.mark.needs_model
 def test_single_token_prompt(gpt2_small) -> None:
-    """Length-1 prompts skip cache priming entirely -- an easy edge to break."""
+    """Length-1 prompts skip cache priming."""
     model, tok = gpt2_small
     ids = torch.tensor([[tok.eos_token_id]])
 
@@ -135,11 +128,9 @@ def test_single_token_prompt(gpt2_small) -> None:
 
 @pytest.mark.needs_model
 def test_forward_pass_count_is_one_per_token(gpt2_small) -> None:
-    """The baseline costs exactly one forward pass per emitted token (+1 priming).
+    """The baseline uses exactly one forward pass per emitted token (+1 priming).
 
-    This is the quantity speculative decoding reduces, so it is worth asserting
-    rather than assuming -- the speedup story is meaningless if the denominator
-    is not what we think it is.
+    Speculative decoding reduces this number, so the baseline count has to be right.
     """
     model, tok = gpt2_small
     ids = tok("The quick brown fox", return_tensors="pt").input_ids
@@ -152,7 +143,7 @@ def test_forward_pass_count_is_one_per_token(gpt2_small) -> None:
 
 @pytest.mark.needs_model
 def test_seeded_sampling_is_reproducible(gpt2_small) -> None:
-    """Same seed, same tokens. Threading an explicit generator is what buys this."""
+    """Same seed, same tokens."""
     from specdec.seeding import make_generator
 
     model, tok = gpt2_small
@@ -169,11 +160,10 @@ def test_seeded_sampling_is_reproducible(gpt2_small) -> None:
 
 @pytest.mark.needs_model
 def test_eos_stops_generation(gpt2_small) -> None:
-    """EOS must terminate the loop rather than run out the token budget."""
+    """EOS must stop the loop before the token budget runs out."""
     model, tok = gpt2_small
     ids = tok("Hello", return_tensors="pt").input_ids
-    # Force EOS to be the only reachable token by making it the argmax target:
-    # instead, assert the mechanism directly with a token we know terminates.
+    # Checks the mechanism with a token that is known to end the run.
     result = generate_baseline(
         model,
         ids,
@@ -185,13 +175,13 @@ def test_eos_stops_generation(gpt2_small) -> None:
 
 @pytest.mark.needs_model
 def test_top_k_and_top_p_restrict_support(gpt2_small) -> None:
-    """Sampling params must actually reach the decoder, not be silently dropped."""
+    """Sampling params must actually reach the decoder."""
     from specdec.seeding import make_generator
 
     model, tok = gpt2_small
     ids = tok("The colour of the sky is", return_tensors="pt").input_ids
 
-    # top_k=1 is greedy by another route: the nucleus is a single token.
+    # top_k=1 is another way to get greedy decoding.
     greedy = generate_baseline(
         model, ids, DecodeConfig(max_new_tokens=12, temperature=0.0), eos_token_id=None
     )

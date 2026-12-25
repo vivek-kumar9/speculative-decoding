@@ -1,18 +1,18 @@
-"""Build benchmarks/prompts/{prose,code,math,chat}.jsonl from real, sourced text.
+"""Builds benchmarks/prompts/{prose,code,math,chat}.jsonl from real text with known
+sources.
 
-Runs on the Mac (data-prep only -- no model generation, no alpha/speedup numbers).
-Each builder returns candidate Prompts with full provenance; the shared pipeline in
-prompts_lib.finalize_set tokenizes with the Qwen tokenizer, filters to a common
-length band, dedupes and samples.
+Runs on the Mac and only prepares data. Each builder returns candidate Prompts with
+their source and license. prompts_lib.finalize_set tokenizes them with the Qwen
+tokenizer, filters to a common length range, removes duplicates and samples.
 
-    python benchmarks/build_prompts.py            # build all four
-    python benchmarks/build_prompts.py --domain math
+  python benchmarks/build_prompts.py            # build all four
+  python benchmarks/build_prompts.py --domain math
 
-See prompts_lib for the contamination and length rationale. Sources:
-  prose : obscure public-domain Project Gutenberg texts (less-canonical => shallow memorisation)
-  code  : MIT/Apache Python repos CREATED AFTER 2024-09-19 (guaranteed unseen)
-  math  : self-generated templated arithmetic (freshly randomised => definitionally unseen)
-  chat  : OpenAssistant OASST1 human prompter turns (Apache-2.0; human-written, not model output)
+prompts_lib explains the contamination and length rules. Sources:
+  prose : lesser-known public-domain Project Gutenberg texts (less likely to be memorised)
+  code  : MIT/Apache Python repos created after 2024-09-19 (can't have been seen)
+  math  : arithmetic from templates with fresh random numbers (can't have been seen)
+  chat  : OpenAssistant OASST1 human prompter turns (Apache-2.0, not model output)
 """
 
 from __future__ import annotations
@@ -44,17 +44,14 @@ def _curl(url: str, timeout: int = 40, headers: list[str] | None = None) -> str:
 
 
 # --------------------------------------------------------------------------
-# math: templated arithmetic word problems -- self-generated, guaranteed unseen
+# math: arithmetic word problems from templates
 # --------------------------------------------------------------------------
 #
-# Templates are HUMAN-STRUCTURED (the wording is authored here, once), and the
-# NUMBERS are freshly randomised, so no specific instance can have been memorised.
-# This dodges both traps at once: not LLM-prose (templates are hand-written), and
-# not contaminated (random instances are new). The user endorsed exactly this.
+# The wording is fixed below and the numbers are random, so no prompt can have been
+# memorised and none is written by a language model.
 
-# A mix of terse and longer templates so the math set spans -- rather than clusters
-# at -- the common length band, letting length-matched sampling converge its median
-# to the other domains'.
+# Short and longer templates, so the set covers the common length range and its median
+# can match the other domains.
 _MATH_TEMPLATES = [
     "What is {a} times {b}?",
     "Divide {a} by {b} and round to the nearest whole number.",
@@ -83,13 +80,13 @@ def build_math(n: int = 240) -> list[Prompt]:
             text=text, domain="math", source="templated-arithmetic",
             license="CC0 (self-generated)",
             provenance=f"template#{i % len(_MATH_TEMPLATES)} a={a} b={b} seed=20240919",
-            post_release=True,   # freshly generated now, after the release
+            post_release=True,  # generated now, after the release
         ))
     return out
 
 
 # --------------------------------------------------------------------------
-# code: MIT/Apache Python repos created AFTER the Qwen release -> surely unseen
+# code: MIT/Apache Python repos created after the Qwen release
 # --------------------------------------------------------------------------
 
 
@@ -102,8 +99,8 @@ def build_code(n_repos: int = 25) -> list[Prompt]:
     for repo in repos:
         full = repo["full_name"]
         created = repo.get("created_at", "")
-        # Pull the repo tree, find a python file, take function/class signature lines
-        # as realistic "continue this" prefixes.
+        # Pull the repo tree, find a Python file and take function/class signatures as
+        # "continue this" prefixes.
         tree = json.loads(_curl(
             f"https://api.github.com/repos/{full}/git/trees/HEAD?recursive=1",
             headers=["Accept: application/vnd.github+json"]) or "{}")
@@ -119,9 +116,8 @@ def build_code(n_repos: int = 25) -> list[Prompt]:
                 sig = line.strip()
                 if not sig.endswith(":") or "test" in sig.lower():
                     continue
-                # A bare signature is often only ~12 tokens; append the first body
-                # line (indented) so the prompt is a realistic multi-line "continue
-                # this" prefix in the common length band, not an outlier-short stub.
+                # A signature alone is often only ~12 tokens. Add the first line of the
+                # body so the prompt is multi-line and falls in the common length range.
                 text = sig
                 if idx + 1 < len(lines):
                     nxt = lines[idx + 1].rstrip()
@@ -145,10 +141,8 @@ def build_code(n_repos: int = 25) -> list[Prompt]:
 
 
 def build_prose(gutenberg_ids: list[int] | None = None) -> list[Prompt]:
-    # Deliberately not the most-downloaded classics: less-canonical texts are less
-    # heavily duplicated in web crawl, so shallower memorisation. These are older
-    # public-domain works (pre-release), but their obscurity keeps memorisation low
-    # and, crucially, comparable to the other domains rather than an outlier.
+    # Not the most-downloaded classics. Lesser-known texts are copied less often on the
+    # web, so they should be memorised less. They are all from before the release.
     ids = gutenberg_ids or [4217, 8710, 13529, 20748, 27681, 33283, 41267, 50133,
            7841, 11921, 16389, 22120, 28054, 35688, 43936, 51293]
     out: list[Prompt] = []
@@ -160,7 +154,7 @@ def build_prose(gutenberg_ids: list[int] | None = None) -> list[Prompt]:
         body = re.split(r"\*\*\* START OF (?:THE|THIS) PROJECT GUTENBERG", raw)
         body = body[-1] if len(body) > 1 else raw
         body = re.split(r"\*\*\* END OF (?:THE|THIS) PROJECT GUTENBERG", body)[0]
-        # Sentence-ish prefixes: take the first clause of substantial sentences.
+        # Take the first clause of longer sentences.
         for sent in re.split(r"(?<=[.!?])\s+", body):
             sent = re.sub(r"\s+", " ", sent).strip()
             words = sent.split()
@@ -213,25 +207,20 @@ def build_chat(limit: int = 8000) -> list[Prompt]:
 
 
 # --------------------------------------------------------------------------
-# post-release, same-domain references for the contamination probe
+# post-release references from the same domain, for the contamination probe
 # --------------------------------------------------------------------------
 #
-# The within-source held-out set (built above) is BLIND to whole-source
-# memorization: for a pre-release source, if Qwen memorised the source it memorised
-# the held-out items too, so both are depressed and the delta reads ~0 -- a false
-# "clean". The fix is a SAME-DOMAIN, GUARANTEED-UNSEEN reference: text created after
-# the 2024-09-19 release. If a pre-release prompt set sits well below its matched
-# post-release reference at similar length, that is whole-source memorization the
-# delta cannot see. Only the two PRE-RELEASE domains (prose, chat) need this;
-# math/code prompts are already post-release.
+# The held-out set comes from the same source as the prompts. If Qwen memorised a
+# pre-release source as a whole, it memorised the held-out items too, and the delta is
+# ~0 even though the set isn't clean. So prose and chat also get a reference made of
+# text from after the 2024-09-19 release. If the prompts score well below it at a
+# similar length, the source was memorised. math and code prompts are post-release
+# already.
 #
-# Both references come from Wikipedia (the reliable post-release permissive source).
-# Register caveats, documented in PROVENANCE:
-#   prose : modern EXPOSITORY prose (new article leads) vs the OLD LITERARY prompts
-#           -- a real era/register gap, so the prose probe is the weakest; a LARGE
-#           gap is suggestive, a small one inconclusive.
-#   chat  : recent human questions (Teahouse) vs OASST human questions -- close
-#           register (informal Q&A), minimal era gap; the cleaner of the two.
+#   prose : Gutenberg books posted after the release, in the same literary style
+#   chat  : recent Wikipedia help-page questions, close in style to the OASST questions
+#
+# See PROVENANCE.md for the limits of each.
 
 
 def _wiki_api(params: str) -> dict:
@@ -243,27 +232,21 @@ def _wiki_api(params: str) -> dict:
 
 
 def build_prose_ref() -> list[Prompt]:
-    """REGISTER-MATCHED post-release prose: Gutenberg books POSTED after 2024-09-19.
+    """Post-release prose: Gutenberg books posted after 2024-09-19.
 
-    The prose PROMPTS are obscure Gutenberg literary prose. A modern-expository
-    reference (Wikipedia) would confound register with memorization -- worse, in the
-    WRONG direction: expository prose is intrinsically lower-surprisal than literary,
-    so the register gap RAISES prompt surprisal while memorization LOWERS it, and the
-    two cancel, letting a memorised set read as clean. So the reference must be the
-    SAME register: obscure Gutenberg literary prose, differing from the prompts only
-    in that it was POSTED after the release and so is far less likely to be in the
-    crawl.
+    The prose prompts are literary, so the reference has to be literary too. Modern
+    expository text such as Wikipedia has lower surprisal than literary text. That
+    raises the prompts' relative surprisal while memorisation lowers it, and the two can
+    cancel, so a memorised set could look clean.
 
-    Caveat (documented, and attached to the number): Gutenberg's "posted" date is the
-    DIGITISATION date, not authorship -- the works are old. The unseen guarantee rests
-    on the book being absent from Gutenberg (the canonical source for these texts) at
-    pretraining-crawl time; recently-digitised obscure books are often their first
-    online appearance. Weaker than the "created-after" guarantee the code/math sets
-    have, but the register now matches, which is the failure this fixes.
+    Limitation, also saved with the results: the "posted" date is when Gutenberg
+    digitised the book, not when it was written. The text counts as unseen only if it
+    wasn't on Gutenberg when the training data was collected. This is weaker than for
+    the code and math sets.
     """
     recent = _curl("https://www.gutenberg.org/browse/recent/last30")
     ids = [int(m) for m in re.findall(r'href="/ebooks/(\d+)"', recent)]
-    ids = [g for g in dict.fromkeys(ids) if g > 78000][:30]   # 78000+ = posted well post-cutoff
+    ids = [g for g in dict.fromkeys(ids) if g > 78000][:30]  # 78000+ = posted well after the release
     out: list[Prompt] = []
     for gid in ids:
         raw = _curl(f"https://www.gutenberg.org/files/{gid}/{gid}-0.txt") or \
@@ -295,8 +278,8 @@ def build_chat_ref() -> list[Prompt]:
                  "Wikipedia:Reference_desk/Language"):
         data = _wiki_api(f"action=parse&page={page}&prop=wikitext")
         wt = data.get("parse", {}).get("wikitext", {}).get("*", "")
-        # Each == Heading == starts a thread; the following prose lines are the human
-        # question. Take the first substantial sentence of each thread.
+        # Each == Heading == starts a thread, followed by the human question. Take the
+        # first long sentence of each thread.
         for block in re.split(r"\n==[^=].*?==\n", wt)[1:]:
             block = re.sub(r"\{\{[^}]*\}\}", "", block)
             block = re.sub(r"\[\[([^\]|]*\|)?([^\]]*)\]\]", r"\2", block)
@@ -341,9 +324,7 @@ def main() -> None:
               f"max={stats['max']}] post_release={post}/{stats['n']} holdout={len(held)}",
               flush=True)
 
-    # Same-domain post-release references for the pre-release domains (prose, chat).
-    # These give the probe a guaranteed-unseen, register-matched anchor that the
-    # within-source held-out cannot -- see REF_BUILDERS above.
+    # Post-release references for prose and chat. See REF_BUILDERS above.
     if args.domain in ("all",) + tuple(REF_BUILDERS):
         for d, builder in REF_BUILDERS.items():
             if args.domain not in ("all", d):

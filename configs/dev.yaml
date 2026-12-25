@@ -1,63 +1,44 @@
-# The single dev + correctness config. Runs on the M1 Air, CPU only.
+# Config for development and the correctness tests. Runs on the M1 Air, CPU only.
 #
 # Why distilgpt2 -> gpt2 (~0.8GB) and not gpt2 -> gpt2-medium (~2.0GB):
 #
-#   Correctness does not care about the draft/target size ratio. The ratio only
-#   matters for alpha-vs-c, and c is a *timing* measurement -- this machine is
-#   stipulated non-publishable for timing (fanless, thermally throttles), so no
-#   ratio here buys anything that isn't measured properly on Colab.
+#   Correctness doesn't depend on the draft/target size ratio. The ratio matters for
+#   alpha vs c, and c is a timing number, which this machine can't measure properly.
 #
-#   What the ratio does cost is memory. Measured on the dev machine: with
-#   gpt2 + gpt2-medium resident, free RAM collapsed to ~56MB and the box swap-
-#   thrashed -- one gpt2-medium forward pass took 1308ms against gpt2's 43ms
-#   (30x the cost for 2.9x the parameters; that gap is swap, not compute), and
-#   speculative decoding ran 24x SLOWER than the baseline it is meant to beat.
-#   Speculative decoding is the worst case for a memory-starved machine: it
-#   alternates between two models, forcing both weight sets resident, so they
-#   thrash against each other.
+#   The larger pair doesn't fit in memory. With gpt2 + gpt2-medium loaded, free RAM
+#   dropped to ~56MB and the machine swapped. One gpt2-medium forward pass took 1308ms
+#   against 43ms for gpt2 (30x the time for 2.9x the parameters), and speculative
+#   decoding ran 24x slower than the baseline.
 #
 #   Measured, same prompts, same settings:
 #     distilgpt2 -> gpt2         5.0 s/prompt   alpha=0.638
-#     gpt2       -> gpt2-medium 51.0 s/prompt   (swap-bound)
+#     gpt2       -> gpt2-medium 51.0 s/prompt   (swapping)
 #
-#   Closing other apps fixes it today. It does not fix it tomorrow: this is a
-#   daily-driver 8GB laptop and the browser comes back. A 0.8GB working set still
-#   fits when it does, which is what makes this the durable choice rather than
-#   merely the faster one.
+#   The smaller pair still fits when a browser is open.
 #
-# Verified, not assumed: distilgpt2 shares gpt2's vocabulary exactly --
-# fingerprint 140f02bb05c0d82c, 50257 tokens, zero embedding padding. Checked by
-# specdec.models.assert_tokenizer_compatible at load time, not read off a card.
+# distilgpt2 has exactly gpt2's vocabulary: fingerprint 140f02bb05c0d82c, 50257 tokens,
+# no embedding padding. specdec.models.assert_tokenizer_compatible checks this at load.
 #
-# alpha=0.638 despite distilgpt2 being distilled *from* gpt2 -- high enough to be
-# a realistic draft, far enough from 1.0 that the rejection and rollback paths
-# genuinely execute. The greedy gate asserts 0 < alpha < 1 so it cannot pass
-# vacuously.
+# alpha=0.638 is far enough from 1.0 that rejections and rollback do happen. The greedy
+# test asserts 0 < alpha < 1.
 #
-# fp32, not fp16: MPS fp16 has accumulation quirks that would make the chi-square
-# test flake, and debugging a non-bug is the most expensive kind of debugging.
+# fp32, because fp16 accumulation on MPS would make the chi-square test flaky.
+# device is cpu, because the test suite never uses MPS.
 #
-# device: cpu, not mps. The test suite never touches MPS -- correctness must not
-# depend on a backend whose numerics this project does not validate.
-#
-# Rollback coverage is NOT left to this pair's acceptance rate. Rollback only runs
-# on rejection, so any real pair exercises it only as often as it happens to
-# disagree -- coverage by sampling luck, and a *better* draft would test it less.
-# tests/stub_draft.py drives every rollback path deterministically instead. This
-# pair is the integration check on top of that, not the source of coverage.
+# Rollback only runs after a rejection, so with a real pair its coverage depends on how
+# often the models disagree. tests/stub_draft.py covers every rollback path directly, and
+# this pair is an integration check on top of that.
 name: dev
 draft_model: distilgpt2  # 82M
 target_model: gpt2       # 124M
 dtype: fp32
 device: cpu
 seed: 1234
-# Explicit, never the library default: eager vs sdpa materially changes tokens/sec,
-# and transformers picks the default from what happens to be installed -- so an
-# unrecorded default can move between two runs of the same benchmark. The resolved
-# value is asserted at load and recorded into every results JSON.
-# Not flash_attention_2: the T4 is Turing (SM 7.5); FA2 needs Ampere (SM 8.0+).
+# Set explicitly, because eager and sdpa run at different speeds and the transformers
+# default depends on what is installed. Checked at load and saved in every results JSON.
+# Not flash_attention_2: the T4 is Turing (SM 7.5) and FA2 needs Ampere (SM 8.0+).
 attn_implementation: sdpa
 notes: >
   Dev/correctness pair, ~0.8GB total, ungated, identical tokenizer, measured
-  alpha=0.638. NOT a benchmarking target: the M1 Air is fanless and thermally
-  throttles, so no latency number from this config may enter the README.
+  alpha=0.638. Not for benchmarks: the M1 Air is fanless and throttles, so no latency
+  number from this config goes into the README.

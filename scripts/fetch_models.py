@@ -1,13 +1,11 @@
 #!/usr/bin/env python
-"""Pre-populate the HF cache with the weights every config needs.
+"""Downloads the weights every config needs into the HF cache.
 
-Run once per machine (``make fetch-models``). The test suite is offline by default
-so that its runtime is a property of the code rather than of the network -- which
-means the cache has to be filled deliberately, here.
+Run once per machine (``make fetch-models``). The test suite is offline by default, so
+the cache has to be filled first.
 
-Downloads are resumable: huggingface_hub keeps ``.incomplete`` blobs and picks up
-where it left off, so an interrupted run can simply be re-run. That matters on a
-slow link -- the dev machine measured ~260 KB/s against the HF CDN.
+Downloads can be resumed: huggingface_hub keeps ``.incomplete`` files and continues from
+there. This helps on a slow link. The dev machine got ~260 KB/s from the HF CDN.
 """
 
 from __future__ import annotations
@@ -21,9 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from specdec.models import CONFIG_DIR, load_config  # noqa: E402
 
-# Everything transformers actually opens. Deliberately narrow: a bare
-# snapshot_download also pulls ONNX/TF/Flax variants of the same weights, which on
-# a slow link is a large amount of time spent downloading files nothing will read.
+# The files transformers actually opens. snapshot_download alone would also pull the
+# ONNX/TF/Flax versions of the same weights.
 FILES = [
     "config.json",
     "model.safetensors",
@@ -77,8 +74,8 @@ def main() -> int:
     elif args.configs:
         names = args.configs
     else:
-        # Benchmark weights are large and only ever needed on Colab, so they are
-        # not fetched by default onto a laptop with a disk quota.
+        # Benchmark weights are large and only needed on Colab, so they aren't fetched
+        # by default.
         names = ["dev"]
 
     repos: list[str] = []

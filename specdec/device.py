@@ -1,21 +1,15 @@
 """Device and dtype resolution.
 
-This module is the *only* place in the package permitted to touch
-``torch.cuda.*`` or ``torch.mps.*``. Everything else goes through
-:func:`sync`, :func:`resolve_device` and :func:`device_report`.
+This is the only module in the package that uses ``torch.cuda.*`` or ``torch.mps.*``.
+Everything else calls :func:`sync`, :func:`resolve_device` and :func:`device_report`.
 
-The reason for the rule is measurement integrity. CUDA kernel launches are
-asynchronous, so a timed region that does not synchronise measures the time to
-*enqueue* work, not to do it. Centralising the backend dispatch means a timing
-harness cannot silently forget to synchronise on one backend while remembering
-on another.
+CUDA kernel launches are asynchronous, so a timed region without a sync measures how
+long it takes to queue the work and not to do it. With the backend calls in one place,
+the timing code can't miss the sync on one backend.
 
-Publishability
---------------
-Only CUDA is a valid benchmarking target for this project. The dev machine is a
-fanless M1 Air that thermally throttles under sustained load, so any latency it
-produces is unpublishable by construction, not by preference. :func:`is_publishable`
-encodes that, and the benchmark harness stamps the answer into every results JSON.
+Only CUDA numbers are publishable. The dev machine is a fanless M1 Air that throttles
+under sustained load, so its latencies aren't valid. :func:`is_publishable` encodes
+this, and the benchmark saves the answer in every results JSON.
 """
 
 from __future__ import annotations
@@ -30,7 +24,7 @@ import torch
 
 _VALID_DEVICE_KINDS = ("cuda", "mps", "cpu")
 
-# Only CUDA produces numbers that may enter the README. See module docstring.
+# Only CUDA numbers may go into the README. See the module docstring.
 _PUBLISHABLE_KINDS = frozenset({"cuda"})
 
 _NON_PUBLISHABLE_BANNER = """
@@ -40,7 +34,7 @@ _NON_PUBLISHABLE_BANNER = """
   Device resolved to: {kind}
   Only 'cuda' is a valid benchmarking target for this project.
 
-  Timing numbers from this device MUST NOT enter the README, plots, or any
+  Timing numbers from this device must not go into the README, plots, or any
   docstring. This run's JSON is tagged "publishable": false.
 
   Reason: the dev machine (Apple M1 Air, fanless) thermally throttles under
@@ -53,12 +47,11 @@ _NON_PUBLISHABLE_BANNER = """
 
 
 def resolve_device(requested: str | None = None) -> torch.device:
-    """Resolve a device string to a concrete ``torch.device``.
+    """Resolve a device string to a ``torch.device``.
 
-    ``requested=None`` or ``"auto"`` picks the best available backend in the
-    order cuda > mps > cpu. An explicit request for an unavailable backend is an
-    error rather than a silent downgrade: silently falling back to CPU is how a
-    benchmark ends up measuring the wrong hardware and nobody notices.
+    ``requested=None`` or ``"auto"`` picks the best available backend in the order cuda
+    > mps > cpu. Asking for a backend that isn't available is an error. Falling back to
+    CPU without saying so could end in a benchmark of the wrong hardware.
     """
     if requested is None or requested == "auto":
         if torch.cuda.is_available():
@@ -80,10 +73,10 @@ def resolve_device(requested: str | None = None) -> torch.device:
 
 
 def sync(device: torch.device | str) -> None:
-    """Block until all queued work on ``device`` has completed.
+    """Wait until all queued work on ``device`` has finished.
 
-    Call this before *and* after every timed region. On CPU it is a no-op, which
-    is correct: CPU work is already synchronous by the time the call returns.
+    Call this before and after every timed region. It does nothing on CPU, where work is
+    already synchronous.
     """
     kind = torch.device(device).type
     if kind == "cuda":
@@ -94,11 +87,10 @@ def sync(device: torch.device | str) -> None:
 
 
 def resolve_dtype(name: str | None, device: torch.device) -> torch.dtype:
-    """Resolve a dtype name against a device, rejecting known-bad combinations.
+    """Resolve a dtype name for a device and reject combinations that don't work.
 
-    fp16 on CPU is rejected outright. PyTorch's CPU fp16 kernels are slow and
-    have accumulation behaviour that differs from the accelerator path, which
-    would make a CPU correctness result a poor proxy for the GPU one.
+    fp16 on CPU is rejected. PyTorch's CPU fp16 kernels are slow and accumulate
+    differently from the GPU ones, so a CPU result would say little about the GPU.
     """
     if name is None or name == "auto":
         return torch.float16 if device.type == "cuda" else torch.float32
@@ -125,14 +117,14 @@ def resolve_dtype(name: str | None, device: torch.device) -> torch.dtype:
 
 
 def is_publishable(device: torch.device | str) -> bool:
-    """Whether timing numbers from ``device`` may enter the README."""
+    """Whether timing numbers from ``device`` can go into the README."""
     return torch.device(device).type in _PUBLISHABLE_KINDS
 
 
 def warn_if_not_publishable(device: torch.device | str) -> bool:
-    """Print a loud banner if ``device`` cannot produce publishable timings.
+    """Print a warning if timings from ``device`` can't be published.
 
-    Returns the publishability flag so callers can stamp it into results JSON.
+    Returns the flag so callers can save it in the results JSON.
     """
     if is_publishable(device):
         return True
@@ -165,8 +157,7 @@ def _nvidia_smi(query: str) -> str | None:
 def gpu_clocks() -> dict[str, float] | None:
     """Sample SM clock (MHz) and GPU temperature (C), or None if not on NVIDIA.
 
-    Used by the benchmark harness to detect thermal/power throttling across a
-    long Colab session.
+    The benchmark uses this to detect throttling during a long Colab session.
     """
     raw = _nvidia_smi("clocks.sm,temperature.gpu")
     if raw is None:
@@ -198,7 +189,7 @@ def reset_peak_memory(device: torch.device | str) -> None:
 
 @dataclass(frozen=True)
 class DeviceReport:
-    """Everything about the execution environment that belongs in a results JSON."""
+    """Everything about the environment that goes into a results JSON."""
 
     device: str
     publishable: bool
@@ -225,11 +216,11 @@ class DeviceReport:
 
 
 def device_report(device: torch.device | str) -> DeviceReport:
-    """Collect environment provenance for a results JSON.
+    """Collect environment details for a results JSON.
 
-    ``torch_version`` is *recorded, not pinned*, on the benchmark machine: Colab
-    ships its own torch build and reinstalling it per session costs more than the
-    pin buys. Reproducibility there comes from pinning the Colab runtime image.
+    ``torch_version`` is recorded and not pinned on the benchmark machine. Colab ships
+    its own torch build, and reinstalling it every session isn't worth it. Pinning the
+    Colab runtime image is what makes runs reproducible.
     """
     dev = torch.device(device)
     gpu_name: str | None = None

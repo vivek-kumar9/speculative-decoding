@@ -1,21 +1,15 @@
-"""Validate DynamicCache.crop() on the ACTUAL benchmark pair (Qwen2, GQA, fp16, T4).
+"""Checks DynamicCache.crop() on the benchmark pair (Qwen2, GQA, fp16, T4).
 
 Paste into one Colab cell on a T4 runtime.
 
-Why a second cell
------------------
-The first validation cell proved crop() on gpt2. gpt2 is multi-head attention:
-num_key_value_heads == num_attention_heads. Qwen2 is **grouped-query attention** --
-several query heads share one KV head -- so its KV cache tensors have a different
-head dimension, and crop() slices a differently-shaped thing. Nothing about the
-gpt2 result transfers. Assuming it would be exactly the class of assumption the
-first cell existed to kill, one architecture over.
+The first validation cell tested crop() on gpt2, which uses multi-head attention
+(num_key_value_heads == num_attention_heads). Qwen2 uses grouped-query attention, where
+several query heads share one KV head, so its cache tensors have a different head
+dimension and need their own test.
 
-This also exercises fp16 (the benchmark dtype) rather than fp32, and reports peak
-VRAM after load so the T4's 16GB headroom is a measured fact rather than a hope.
-
-Prints num_attention_heads vs num_key_value_heads for both models, to prove GQA was
-actually exercised rather than silently falling back to MHA.
+This also uses fp16, the benchmark dtype, and reports peak VRAM after loading. It prints
+num_attention_heads and num_key_value_heads for both models to show that GQA was really
+tested.
 """
 
 # ============================ COLAB CELL START ============================
@@ -35,9 +29,8 @@ print(f"torch        : {torch.__version__} | cuda {torch.version.cuda}")
 print(f"gpu          : {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NONE'}")
 cap = torch.cuda.get_device_capability(0) if torch.cuda.is_available() else None
 print(f"capability   : {cap}  (T4 = (7, 5) Turing; FA2 needs (8, 0)+)")
-# The runtime image is what pins reproducibility on Colab -- the torch version is
-# downstream of it. Every script prints it, and it goes into every results JSON.
-# "near-certainly the same image" is exactly the standard these cells replace.
+# The runtime image is what makes Colab runs reproducible, so every script prints it and
+# saves it in the results JSON.
 print(f"runtime tag  : {os.environ.get('COLAB_RELEASE_TAG')}")
 
 if not torch.cuda.is_available():
@@ -50,10 +43,10 @@ out = subprocess.run(
 ).stdout
 print("\n--- pip ---\n" + out)
 
-# Run in a FRESH interpreter. In a notebook sys.modules keeps the already-imported
-# transformers (5.13.1), so an import here would silently return the old version
-# even with 4.57.6 on disk. The real bootstrap restarts the runtime instead; this
-# cell is standalone, so a subprocess is the equivalent isolation.
+# Run in a new interpreter. The notebook keeps the already imported transformers
+# (5.13.1) in sys.modules, so an import here would return the old version. The bootstrap
+# restarts the runtime for this reason. This cell is standalone, so it uses a
+# subprocess.
 CHECK = r'''
 import json, torch, transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
@@ -87,7 +80,7 @@ for role, name in PAIR.items():
 o["peak_vram_after_load_gb"] = torch.cuda.max_memory_allocated() / 1024**3
 o["total_vram_gb"] = torch.cuda.get_device_properties(0).total_memory / 1024**3
 
-# Tokenizer compatibility -- verified, not read off a card.
+# Tokenizer compatibility.
 td = AutoTokenizer.from_pretrained(PAIR["draft"])
 tt = AutoTokenizer.from_pretrained(PAIR["target"])
 o["tokenizers_identical"] = td.get_vocab() == tt.get_vocab()
@@ -129,7 +122,7 @@ for role, m in models.items():
 o["rollback"] = results
 o["verdict"] = "PASS" if all(r["rollback_ok"] for r in results.values()) else "FAIL"
 if not (o["draft"]["is_gqa"] and o["target"]["is_gqa"]):
-    o["verdict"] = "FAIL: expected GQA but got MHA -- the check did not exercise GQA"
+    o["verdict"] = "FAIL: expected GQA but got MHA, so GQA was not tested"
 if not o["tokenizers_identical"]:
     o["verdict"] = "FAIL: Qwen draft/target tokenizers differ"
 print("SPECDEC_QWEN " + json.dumps(o))
@@ -144,7 +137,7 @@ line = next((l for l in raw.splitlines() if l.startswith("SPECDEC_QWEN ")), None
 
 print("=" * 72)
 if line is None:
-    print("RESULT: FAIL — check did not complete:\n")
+    print("RESULT: FAIL. Check did not complete:\n")
     print(raw[-3000:])
 else:
     r = json.loads(line[len("SPECDEC_QWEN "):])
