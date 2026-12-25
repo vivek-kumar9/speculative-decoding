@@ -30,7 +30,7 @@ There are more full accepts than the geometric model predicts, and the excess gr
 accepts are also slightly more common (+0.7% / +0.5%).
 
 An earlier estimate, worked out from means that included clamped iterations, gave +7.7% / +17.6%. The
-identity behind it doesn't hold with clamped iterations, so it was too high. The direct measurement above
+identity behind it doesn't hold with clamped iterations, so it was ~2-3x too high. The direct measurement above
 replaces it.
 
 ## Within prompts and between prompts

@@ -23,7 +23,7 @@ The dev pair is from the gpt2 family and runs on CPU.
 | Phase | State | Where |
 |---|---|---|
 | P0-P2: scaffold, device handling, seeding, core decoder | done | |
-| P3: distributional equivalence (Tier 0 algebra, Tier 1 Monte Carlo, Tier 2 shadow check) | done | `tests/test_sampling.py`, `specdec/shadow.py`, commits c84911a to b2b2c61 |
+| P3: distributional equivalence (Tier 0 algebra, Tier 1 Monte Carlo, Tier 2 shadow check) | done | `tests/test_sampling.py`, `specdec/shadow.py`, commits c84911a to b2b2c61 (including 85a9d4e and 6ae9702) |
 | P4: contamination probe and held-out prompt sets | done | `specdec/surprisal.py`, `benchmarks/prompts/`, commits 36fbdb1, fe8f366, d039a64, 7447e58 |
 | P5: timing harness (environment info, c, chat-template ablation, sweep, batch ablation) | code done | `benchmarks/run_bench.py`, `specdec/metrics.py`, commits 9f70fb7, 416771d |
 | Colab Cell A: Qwen fp16 cache correctness, single and batched | passed | τ=0.192, measured on the T4 |
@@ -56,8 +56,8 @@ the FLOP ratio is ~0.17. This isn't what `c` means in the Leviathan formula.
 - `result["c"]` is still the B=1 value and is labelled as launch-bound.
 - Tested by `tests/test_metrics.py::test_measure_cost_ratio_decode_regime_primed_cache`.
 
-**2. The default grid is smaller.** The full grid has 84 sweep configs plus 6 batch configs and
-would take ~15-38 h. `run_bench.py::build_sweep` now changes one setting at a time around
+**2. The default grid is smaller.** The full grid has 84 sweep configs plus 6 batch configs, 90
+in total, and would take ~15-38 h. `run_bench.py::build_sweep` now changes one setting at a time around
 (prose, γ=4, T=1.0):
 
 - γ in {1,2,3,4,5,6,8}: 7 configs
@@ -69,9 +69,10 @@ repeats=20 and max_new=128.
 
 The defaults are `STAR_REPEATS=12`, `STAR_MAX_NEW=96` and `n_prompts=12`. `--repeats` and
 `--max-new` override them. Estimated run time, based on 166 s/prompt observed at 12 prompts, 20
-repeats and 128 tokens:
+repeats and 128 tokens (one forward pass takes ≈32 ms on a contended T4 and ≈22 ms on a fresh one).
+The target is ~2 h, so the default is over it:
 
-| repeats/max_new | α | uncontended T4 | contended T4 |
+| repeats/max_new | α | fresh T4 | contended T4 |
 |---|---|---|---|
 | 12/96 (default) | unchanged | ~2.5 h | ~3.7 h |
 | 8/96 (recommended) | unchanged | ~2.0 h | ~2.8 h |

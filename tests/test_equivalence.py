@@ -1,10 +1,10 @@
-"""Phase 3: distributional equivalence.
+"""Phase 3: distributional equivalence. All three tiers fit in the 5-minute CPU budget.
 
   Tier 0  analytic identity, no models. In test_sampling.py: the output probability is checked in closed form against p' to 1e-6, with no sampling noise. Catches algebra errors in the residual and the acceptance ratio.
 
   Tier 1  Monte Carlo with N >= 20,000 and two forward passes per prefix (here). For each prefix, compute q'(.|prefix) and p'(.|prefix) once, then run all 20k accept/reject trials as tensor operations on those logits. This tests the accept/reject code for iteration 1 in under a second, without 20,000 full decoding runs.
 
-  Tier 2  shadow check on real generation (here). Tiers 0 and 1 never use the KV cache, so they can't catch rollback bugs.
+  Tier 2  end-to-end on real generation, N ~ 2000, comparing the first 3 emitted tokens with the baseline (here). Tiers 0 and 1 never use the KV cache, so they can't catch rollback bugs.
 
 Why Tier 1 compares with exact p'
 ---------------------------------
@@ -355,7 +355,8 @@ def shadow_cal(pair):
 
     Uses specdec.shadow.calibrate_tau, so the Mac test and the Colab stage share the
     same calibration. The tolerance is measured in every run and never reused: a tau
-    from gpt2/fp32 (~5e-4) isn't valid for Qwen/fp16, where normal drift is much larger.
+    from gpt2/fp32 (~5e-4) isn't valid for Qwen/fp16, where normal drift is much larger
+    (fp16 relative epsilon ~1e-3 vs fp32's ~1e-7).
     The returned dict records the device and dtype.
     """
     from specdec.shadow import calibrate_tau

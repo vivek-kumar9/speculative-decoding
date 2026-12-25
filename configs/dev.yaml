@@ -14,7 +14,7 @@
 #     distilgpt2 -> gpt2         5.0 s/prompt   alpha=0.638
 #     gpt2       -> gpt2-medium 51.0 s/prompt   (swapping)
 #
-#   The smaller pair still fits when a browser is open.
+#   This is an 8GB laptop in daily use, and a 0.8GB pair still fits when a browser is open.
 #
 # distilgpt2 has exactly gpt2's vocabulary: fingerprint 140f02bb05c0d82c, 50257 tokens,
 # no embedding padding. specdec.models.assert_tokenizer_compatible checks this at load.

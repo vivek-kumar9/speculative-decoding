@@ -6,8 +6,8 @@ same 101 tests take:
   ~31s   with HF_HUB_OFFLINE=1   (cached weights, no network)
   ~360s  without it              (every from_pretrained checks metadata online)
 
-The difference is only network latency. Offline, the runtime depends on the code and not
-on the connection.
+The ~11x difference is only network latency. Offline, whether the
+suite fits in 5 minutes depends on the code and not on the connection.
 
 Set ``SPECDEC_ALLOW_DOWNLOAD=1`` to allow downloads (see ``make fetch-models``).
 """

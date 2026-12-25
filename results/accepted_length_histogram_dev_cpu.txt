@@ -27,5 +27,6 @@ temperature=1.0, M1 MacBook Air. "publishable": false, contains no timing.
 
 Note: this neither shows nor rules out over-dispersion. With ~400 iterations,
 SE(var ratio) ~ sqrt(2/n) ~ 7%, so ratios of 0.992 and 0.951 can't be told apart
-from 1.0. distilgpt2 is also distilled from gpt2, so this pair is the least likely
-to show autocorrelation. It still has to be tested on Qwen with more iterations.
+from 1.0. Effects below ~10% can't be detected here. distilgpt2 is also distilled
+from gpt2, so this pair is the least likely to show autocorrelation. It still has
+to be tested on Qwen with more iterations (Phase 6).

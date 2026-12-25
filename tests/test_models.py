@@ -1,6 +1,6 @@
 """Tests for config loading and tokenizer compatibility.
 
-If draft and target disagree about a token id, the acceptance test compares the
+If draft and target disagree about a token id (say 4242), the acceptance test compares the
 probabilities of two different symbols. Nothing crashes and the text stays fluent, but
 the distribution is not the target's. Model cards claim compatibility, and these tests
 check it.

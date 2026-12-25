@@ -9,8 +9,8 @@ Order:
   3. Chat-template ablation. If the template changes alpha by different amounts in different domains, the cross-domain numbers have to be read differently, so this runs before the sweep.
   4. The sweeps over gamma, temperature and domain, then batch size.
 
-Timing rules (see specdec/metrics.py): sync(device) around every timed region, warmup
-runs discarded, median and IQR over repeats, and baseline and speculative runs
+Timing rules (see specdec/metrics.py): sync(device) around every timed region, >=5
+warmup runs discarded, median and IQR over >=20 repeats, and baseline and speculative runs
 alternated so that clock drift on Colab affects both. Results are saved after every
 config, and --resume skips configs already on disk.
 """
@@ -56,7 +56,7 @@ STAR_MAX_NEW = 96
 
 # Star ablation: change one setting at a time around an anchor config. This covers
 # speedup vs gamma, alpha per domain and temperature with 12 configs where the full grid
-# has 84. The three axes meet at the anchor, which runs only once.
+# has 84 (~1/7). The three axes meet at the anchor, which runs only once.
 STAR_ANCHOR = ("prose", 4, 1.0)          # (domain, gamma, temperature)
 STAR_GAMMAS = [1, 2, 3, 4, 5, 6, 8]
 STAR_DOMAINS = ["prose", "code", "math", "chat"]

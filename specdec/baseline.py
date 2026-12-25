@@ -45,7 +45,7 @@ class DecodeConfig:
     # gamma.
     max_iterations: int | None = None
     # Record a per-iteration trace (speculative only). Off by default, since only the
-    # distribution analysis uses it.
+    # Phase 6 distribution analysis uses it.
     trace: bool = False
     # Record the target's next-token logits at every committed position (speculative
     # only), as produced by the incremental cache. The Tier 2 shadow check compares them
@@ -73,7 +73,7 @@ class DecodeResult:
     num_forward_passes: int = 0      # target-model forward passes
     stats: dict[str, Any] = field(default_factory=dict)
     # Per-iteration records, filled only when DecodeConfig.trace is set. Kept out of
-    # stats so they don't end up in every results JSON.
+    # stats so they don't end up in every results JSON. Only the Phase 6 analysis uses them.
     trace: list = field(default_factory=list)
     # (num_emitted, vocab) target logits at each committed position, filled only when
     # DecodeConfig.record_logits is set. Row k is the distribution that produced the

@@ -7,7 +7,7 @@ The first validation cell tested crop() on gpt2, which uses multi-head attention
 several query heads share one KV head, so its cache tensors have a different head
 dimension and need their own test.
 
-This also uses fp16, the benchmark dtype, and reports peak VRAM after loading. It prints
+This also uses fp16, the benchmark dtype, and not fp32. It reports peak VRAM after loading, out of the T4's 16GB. It prints
 num_attention_heads and num_key_value_heads for both models to show that GQA was really
 tested.
 """

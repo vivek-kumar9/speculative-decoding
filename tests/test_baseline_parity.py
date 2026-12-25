@@ -6,7 +6,8 @@ transforms in the wrong order), the equivalence test would compare against wrong
 and still pass. So it is checked against HuggingFace's own ``generate()``. Greedy
 decoding is deterministic, so the two outputs can be compared token by token.
 
-``generate()`` is only used for checking here and never in the implementation.
+``generate()`` is only used for checking, here and in the Phase 6 cross-check, and never in
+the implementation.
 """
 
 from __future__ import annotations

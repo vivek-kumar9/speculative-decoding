@@ -44,7 +44,7 @@ from .sampling import (
 
 @dataclass(frozen=True)
 class IterationRecord:
-    """One speculative iteration, recorded for the distribution analysis.
+    """One speculative iteration, recorded for the Phase 6 analysis.
 
     A hazard profile needs to know, for each iteration, how far the draft got before a
     rejection and how far it could have got. Off by default, so the benchmark doesn't

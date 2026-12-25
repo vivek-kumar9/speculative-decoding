@@ -53,7 +53,7 @@ def test_measure_cost_ratio_decode_regime_primed_cache() -> None:
 
     If it returns without an error, the cache was primed correctly: the cache is cropped
     back to prime_len after every step, and KVCache.crop raises if it holds fewer tokens
-    than that.
+    than that. Here prime_len=16, so the cache really held >=16.
     """
     from conftest import require_model
 

@@ -45,7 +45,8 @@ test:
 test-fast:
 	$(PYTEST) tests/ -v -m "not needs_model"
 
-# Tests that generate a lot of text, such as the long greedy test. Run on Colab.
+# Tests that generate a lot of text: the 50-prompt greedy test and the Phase 5 sweep
+# validation. Run on Colab.
 test-colab:
 	$(PYTEST) tests/ -v -m "generation_volume"
 

@@ -7,7 +7,7 @@ bit-identically on CUDA.
 
 `crop()` was tested on the dev machine (macOS, CPU, torch 2.9.1). Colab has a different
 torch and transformers, so that result can't be assumed there, and it is better to find
-a problem before the benchmark work starts. If the pin fails, only specdec/cache.py has
+a problem before Phase 4 starts. If the pin fails, only specdec/cache.py has
 to change for transformers 5.x, because no other module uses the cache API.
 
 The script doesn't import specdec or need the repo, so it runs on a fresh Colab runtime.

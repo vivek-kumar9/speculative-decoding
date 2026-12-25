@@ -217,10 +217,10 @@ These values were printed on the Colab runtime itself.
 | transformers pinned by us | 4.57.6 |
 | huggingface-hub after install | 0.36.2 |
 
-**transformers is downgraded.** Colab ships 5.13.1. This project needs 4.57.6 for its cache
-API (`DynamicCache.crop`). On the T4, `crop` truncates 12→8, and the logits after crop and
-replay are bit-identical to a cache that never saw the rejected tokens
-(`max_abs_diff = 0.0`).
+**transformers is downgraded by two major versions in every session.** Colab ships
+5.13.1. This project needs 4.57.6 for its cache API (`DynamicCache.crop`). On the T4, `crop`
+truncates 12→8, and the logits after crop and replay are bit-identical to a cache that never
+saw the rejected tokens (`max_abs_diff = 0.0`).
 
 Installing 4.57.6 also moves `huggingface-hub` to 0.36.2, which is the version the Mac uses,
 and breaks `gradio`, which this repo doesn't import.
@@ -240,7 +240,8 @@ says nothing about Qwen2's grouped-query cache. Measured on the benchmark pair i
 | KV cache shape | `[1, 2, 12, 64]` | `[1, 2, 12, 128]` |
 | crop 12→8, `max|diff|` | 0.0, bit-identical | 0.0, bit-identical |
 
-Both models use sdpa, the tokenizers are identical, and peak VRAM is 6.78 / 14.56 GB.
+Both models use sdpa, the tokenizers are identical, and peak VRAM is 6.78 / 14.56 GB. The GPU
+capability is (7,5), Turing, so FA2 is excluded.
 
 **Vocabulary padding is masked.** Qwen2.5 has `len(tokenizer) = 151665` but
 `config.vocab_size = 151936`. The 271 extra rows are untrained and don't decode to any token,

@@ -5,7 +5,7 @@ At ``gamma = 1`` Eq. 1 is ``1 + alpha``, which also follows from simple arithmet
 are counted correctly.
 
 The capped geometric form (success probability ``1 - alpha``, cap ``gamma + 1``) can
-only be tested at ``gamma >= 2``. The Monte Carlo test below uses gamma >= 3, where ``E
+only be tested at ``gamma >= 2``. The Monte Carlo test below uses gamma in {3, 4}, where ``E
 = 1 + alpha + alpha^2 + alpha^3 + ...``.
 
 Why synthetic distributions

@@ -105,7 +105,7 @@ def measure_cost_ratio(draft_model, target_model, input_ids, device,
       * The cache is primed to ``prime_len`` tokens (default 64). Forward cost grows with cache length, so length 0 would measure the cheapest possible step. 64 is a realistic mid-generation length for these prompts. The cache is cropped back to ``prime_len`` after each step, so every repeat times the same length.
       * ``batch_size`` is the batch size in use. Call once per B to get c(B). As B grows, the forward pass goes from launch-bound (c near 1) towards compute-bound (c near the ~0.17 FLOP ratio of 0.5B/3B). If c(B) falls with B, the value at B=1 was launch-bound.
 
-    The theory vs measured plot needs c(B) and not a single value.
+    The theory vs measured plot (Phase 6) needs c(B) and not a single value.
     """
     import torch
 
